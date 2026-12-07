@@ -796,52 +796,58 @@ local function startKickOnSteal()
 end
 
 --=====================================================================
--- Quick action: clone
+-- Quick action: AP closest
 --=====================================================================
-local function performClone()
-	if type(getgc) ~= "function" then
-		warn("Rez's Defender: getgc is not available")
+local AP_COMMANDS = {"ragdoll", "balloon", "inverse", "jail", "tiny", "morph", "jumpscare", "rocket"}
+
+local function getPlayersByDistance()
+	local character = LocalPlayer.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return {} end
+
+	local origin = hrp.Position
+	local list = {}
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			local otherCharacter = player.Character
+			local otherHrp = otherCharacter and otherCharacter:FindFirstChild("HumanoidRootPart")
+			if otherHrp then
+				table.insert(list, {
+					player = player,
+					distance = (otherHrp.Position - origin).Magnitude,
+				})
+			end
+		end
+	end
+
+	table.sort(list, function(a, b)
+		return a.distance < b.distance
+	end)
+
+	return list
+end
+
+local function apClosest()
+	local closest = getPlayersByDistance()
+	local first = closest[1] and closest[1].player
+	local second = closest[2] and closest[2].player
+
+	if not first then
+		warn("Rez's Defender: no players nearby")
 		return
 	end
 
-	local ok, err = pcall(function()
-		local useItem
-		local checked = 0
-		for _, value in pairs(getgc()) do
-			checked = checked + 1
-			if checked % 1000 == 0 then
-				task.wait()
-			end
-			if typeof(value) == "function" then
-				local info = debug.getinfo(value)
-				if info and info.name == "observeEquippedTool" then
-					useItem = debug.getupvalue(value, 1)
-					break
-				end
+	for _, command in ipairs({"tiny", "rocket", "inverse"}) do
+		sendCommand(command, first)
+	end
+
+	if second then
+		for _, command in ipairs(AP_COMMANDS) do
+			if command ~= "balloon" then
+				sendCommand(command, second)
 			end
 		end
-
-		if not useItem then
-			error("clone remote not found")
-		end
-
-		local packages = ReplicatedStorage:FindFirstChild("Packages")
-		local net = packages and packages:FindFirstChild("Net")
-		if not net then
-			error("Packages.Net not found")
-		end
-
-		local tprem = net:GetChildren()[4]
-		if not tprem then
-			error("clone remote missing")
-		end
-
-		useItem:FireServer()
-		tprem:FireServer()
-	end)
-
-	if not ok then
-		warn("Rez's Defender clone failed: " .. tostring(err))
 	end
 end
 
@@ -1153,7 +1159,7 @@ contentContainer.BackgroundTransparency = 1
 contentContainer.Parent = controlPanel
 
 -- Floating quick actions (separate from the panel, draggable, saved positions)
-local QUICK_BUTTON_WIDTH = 84
+local QUICK_BUTTON_WIDTH = 100
 local QUICK_BUTTON_HEIGHT = 44
 local quickButtons = {}
 
@@ -1291,10 +1297,10 @@ local leaveButton = createQuickButton(
 	"Leave",
 	{ x = 0.02, y = 0.42 }
 )
-local cloneButton = createQuickButton(
-	"CLONE",
+local apButton = createQuickButton(
+	"AP CLOSEST",
 	Color3.fromRGB(130, 90, 220),
-	"Clone",
+	"ApClosest",
 	{ x = 0.02, y = 0.58 }
 )
 
@@ -1302,16 +1308,16 @@ makeQuickButtonDraggable(leaveButton, "Leave", function()
 	LocalPlayer:Kick("rezhub kicked you")
 end)
 
-local cloneBusy = false
-makeQuickButtonDraggable(cloneButton, "Clone", function()
-	if cloneBusy then return end
-	cloneBusy = true
-	local label = cloneButton.Text
-	cloneButton.Text = "..."
+local apBusy = false
+makeQuickButtonDraggable(apButton, "ApClosest", function()
+	if apBusy then return end
+	apBusy = true
+	local label = apButton.Text
+	apButton.Text = "..."
 	task.spawn(function()
-		performClone()
-		cloneButton.Text = label
-		cloneBusy = false
+		apClosest()
+		apButton.Text = label
+		apBusy = false
 	end)
 end)
 
