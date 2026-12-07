@@ -12,6 +12,7 @@ local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
@@ -26,6 +27,8 @@ local isMobile = UserInputService.TouchEnabled and not UserInputService.Keyboard
 local screenGui
 local miniPanel
 local clampPanel
+local stealBar
+local setStealBar
 
 --=====================================================================
 -- Command sending (remote from the working spam script)
@@ -71,6 +74,9 @@ local spamKickEnabled = false
 local spamNoKickEnabled = false
 local antiTPEnabled = false
 local miniPanelEnabled = false
+local autoStealEnabled = false
+local infiniteJumpEnabled = false
+local kickOnStealEnabled = false
 
 local function loadConfig()
 	if not readfile then return end
@@ -91,6 +97,9 @@ local function loadConfig()
 	if type(data.spamNoKickEnabled) == "boolean" then spamNoKickEnabled = data.spamNoKickEnabled end
 	if type(data.antiTPEnabled) == "boolean" then antiTPEnabled = data.antiTPEnabled end
 	if type(data.miniPanelEnabled) == "boolean" then miniPanelEnabled = data.miniPanelEnabled end
+	if type(data.autoStealEnabled) == "boolean" then autoStealEnabled = data.autoStealEnabled end
+	if type(data.infiniteJumpEnabled) == "boolean" then infiniteJumpEnabled = data.infiniteJumpEnabled end
+	if type(data.kickOnStealEnabled) == "boolean" then kickOnStealEnabled = data.kickOnStealEnabled end
 end
 
 local function saveConfig()
@@ -100,6 +109,9 @@ local function saveConfig()
 		spamNoKickEnabled = spamNoKickEnabled,
 		antiTPEnabled = antiTPEnabled,
 		miniPanelEnabled = miniPanelEnabled,
+		autoStealEnabled = autoStealEnabled,
+		infiniteJumpEnabled = infiniteJumpEnabled,
+		kickOnStealEnabled = kickOnStealEnabled,
 	}
 	pcall(function()
 		if makefolder then
@@ -591,6 +603,188 @@ local function spamPlayer(player)
 end
 
 --=====================================================================
+-- Auto Steal (mobile)
+--=====================================================================
+local STEAL_HOLD_DURATION = 1.3
+
+local function promptLooksLikeSteal(prompt)
+	if isStealState(prompt) then return true end
+	local ok, looksLikeSteal = pcall(function()
+		local action = string.lower(prompt.ActionText or "")
+		local object = string.lower(prompt.ObjectText or "")
+		return string.find(action .. " " .. object, "steal", 1, true) ~= nil
+	end)
+	return ok and looksLikeSteal == true
+end
+
+-- Finds the closest steal prompt on another player's plot.
+local function getNearestStealPrompt()
+	local character = LocalPlayer.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return nil end
+
+	local plots = workspace:FindFirstChild("Plots")
+	if not plots then return nil end
+
+	local myPlot = findMyPlot()
+	local bestPrompt, bestDistance = nil, math.huge
+
+	for _, plot in ipairs(plots:GetChildren()) do
+		if plot ~= myPlot then
+			local animals = plot:FindFirstChild("AnimalPodiums")
+			if animals then
+				for _, podium in ipairs(animals:GetChildren()) do
+					local ok, descendants = pcall(function()
+						return podium:GetDescendants()
+					end)
+					if ok then
+						for _, object in ipairs(descendants) do
+							if object:IsA("ProximityPrompt") and object.Enabled and promptLooksLikeSteal(object) then
+								local parent = object.Parent
+								local position = nil
+
+								if parent and parent:IsA("Attachment") then
+									local okPos, worldPos = pcall(function()
+										return parent.WorldPosition
+									end)
+									if okPos then position = worldPos end
+								elseif parent and parent:IsA("BasePart") then
+									position = parent.Position
+								end
+
+								if position then
+									local distance = (hrp.Position - position).Magnitude
+									if distance < bestDistance then
+										bestPrompt = object
+										bestDistance = distance
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestPrompt, bestDistance
+end
+
+local function fireNearestStealPrompt()
+	local prompt, distance = getNearestStealPrompt()
+	if not prompt then
+		if setStealBar then setStealBar(0, "SEARCHING FOR TARGET...") end
+		return false
+	end
+
+	local targetName = ""
+	pcall(function()
+		targetName = prompt.ObjectText or ""
+		if targetName == "" then
+			local parent = prompt.Parent
+			local grandParent = parent and parent.Parent
+			targetName = grandParent and grandParent.Name or ""
+		end
+	end)
+	if targetName == "" then targetName = "BRAINROT" end
+
+	pcall(function()
+		prompt.HoldDuration = STEAL_HOLD_DURATION
+	end)
+
+	local label = "STEALING: " .. targetName
+	if setStealBar then setStealBar(0, label) end
+
+	local maxDistance = prompt.MaxActivationDistance or 10
+	local withinRange = distance and distance <= (maxDistance + 4)
+	local began = false
+
+	if withinRange then
+		began = pcall(function()
+			prompt:InputHoldBegin()
+		end)
+	end
+
+	if began then
+		local startedAt = tick()
+		while autoStealEnabled do
+			local elapsed = tick() - startedAt
+			if setStealBar then
+				setStealBar(math.clamp(elapsed / STEAL_HOLD_DURATION, 0, 1), label)
+			end
+			if elapsed >= STEAL_HOLD_DURATION then break end
+			task.wait(0.03)
+		end
+
+		pcall(function()
+			prompt:InputHoldEnd()
+		end)
+
+		if autoStealEnabled then
+			if setStealBar then setStealBar(1, "STEAL COMPLETE", true) end
+			task.wait(0.25)
+			return true
+		end
+		return false
+	end
+
+	-- Executor fallback for prompts outside normal hold range.
+	if type(fireproximityprompt) == "function" then
+		local ok = pcall(fireproximityprompt, prompt)
+		if ok then
+			if setStealBar then setStealBar(1, "STEAL FIRED", true) end
+			task.wait(0.25)
+			return true
+		end
+	end
+
+	if setStealBar then setStealBar(0, "TARGET OUT OF RANGE") end
+	return false
+end
+
+local function autoStealLoop()
+	while screenGui and screenGui.Parent do
+		if autoStealEnabled then
+			local fired = fireNearestStealPrompt()
+			task.wait(fired and 0.1 or 0.5)
+		else
+			task.wait(0.5)
+		end
+	end
+end
+
+--=====================================================================
+-- Kick on steal (self)
+--=====================================================================
+local function startKickOnSteal()
+	task.spawn(function()
+		local playerGui = LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+		if not playerGui then return end
+		local notificationGui = playerGui:WaitForChild("Notification", 9e9)
+		if not notificationGui then return end
+		local notifications = notificationGui:WaitForChild("Notification", 9e9)
+		if not notifications then return end
+
+		notifications.ChildAdded:Connect(function(child)
+			if not kickOnStealEnabled then return end
+
+			local text = ""
+			pcall(function()
+				text = child.Text
+			end)
+			if type(text) ~= "string" or text:sub(1, 11) ~= "You stole <" then return end
+
+			task.spawn(function()
+				repeat task.wait() until not LocalPlayer:GetAttribute("Stealing")
+				if kickOnStealEnabled then
+					LocalPlayer:Kick(text:gsub("<[^>]->", ""))
+				end
+			end)
+		end)
+	end)
+end
+
+--=====================================================================
 -- Base Defender: detects who is stealing from you
 --=====================================================================
 local function startBaseDefender()
@@ -897,18 +1091,29 @@ contentContainer.Position = UDim2.new(0, 8, 0, 39)
 contentContainer.BackgroundTransparency = 1
 contentContainer.Parent = controlPanel
 
+local toggleScroll = Instance.new("ScrollingFrame")
+toggleScroll.Name = "Toggles"
+toggleScroll.Size = UDim2.new(1, 0, 1, 0)
+toggleScroll.BackgroundTransparency = 1
+toggleScroll.BorderSizePixel = 0
+toggleScroll.ScrollBarThickness = 4
+toggleScroll.ScrollBarImageColor3 = Color3.fromRGB(80, 120, 180)
+toggleScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+toggleScroll.CanvasSize = UDim2.new(0, 0, 0, 406)
+toggleScroll.Parent = contentContainer
+
 -- Toggle builder
 local TOGGLES = {}
 
 local function createToggleButton(text, yPos, enabled, onColor, key)
 	local button = Instance.new("TextButton")
-	button.Size = UDim2.new(1, 0, 0, 52)
+	button.Size = UDim2.new(1, -6, 0, 52)
 	button.Position = UDim2.new(0, 0, 0, yPos)
 	button.BackgroundColor3 = Color3.fromRGB(20, 28, 38)
 	button.BorderSizePixel = 0
 	button.Text = ""
 	button.AutoButtonColor = false
-	button.Parent = contentContainer
+	button.Parent = toggleScroll
 	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 8)
 
 	local btnStroke = Instance.new("UIStroke")
@@ -1017,6 +1222,18 @@ local function setToggle(key, on)
 		if on then
 			defenseArmedAt = tick() + 2
 		end
+	elseif key == "autoSteal" then
+		autoStealEnabled = on
+		if stealBar then
+			stealBar.Visible = on
+		end
+		if setStealBar then
+			setStealBar(0, on and "SEARCHING FOR TARGET..." or "")
+		end
+	elseif key == "infiniteJump" then
+		infiniteJumpEnabled = on
+	elseif key == "kickOnSteal" then
+		kickOnStealEnabled = on
 	elseif key == "miniPanel" then
 		miniPanelEnabled = on
 		if miniPanel then
@@ -1034,7 +1251,10 @@ end
 local kickToggle = createToggleButton("SPAM IF STEALING (KICK)", 0, spamKickEnabled, Color3.fromRGB(200, 80, 100), "spamKick")
 local noKickToggle = createToggleButton("SPAM IF STEALING (NO KICK)", 58, spamNoKickEnabled, Color3.fromRGB(80, 180, 120), "spamNoKick")
 local antiTPToggle = createToggleButton("ANTI-TP SCAM (RECOMMENDED)", 116, antiTPEnabled, Color3.fromRGB(220, 160, 70), "antiTP")
-local miniPanelToggle = createToggleButton("PLAYER SPAM PANEL (MOBILE)", 174, miniPanelEnabled, Color3.fromRGB(150, 110, 235), "miniPanel")
+local autoStealToggle = createToggleButton("AUTO STEAL (1.3s HOLD)", 174, autoStealEnabled, Color3.fromRGB(70, 190, 220), "autoSteal")
+local infiniteJumpToggle = createToggleButton("INFINITE JUMP", 232, infiniteJumpEnabled, Color3.fromRGB(100, 170, 255), "infiniteJump")
+local kickOnStealToggle = createToggleButton("KICK ON STEAL (SELF)", 290, kickOnStealEnabled, Color3.fromRGB(230, 100, 70), "kickOnSteal")
+local miniPanelToggle = createToggleButton("PLAYER SPAM PANEL (MOBILE)", 348, miniPanelEnabled, Color3.fromRGB(150, 110, 235), "miniPanel")
 
 kickToggle.button.Activated:Connect(function()
 	setToggle("spamKick", not spamKickEnabled)
@@ -1044,6 +1264,15 @@ noKickToggle.button.Activated:Connect(function()
 end)
 antiTPToggle.button.Activated:Connect(function()
 	setToggle("antiTP", not antiTPEnabled)
+end)
+autoStealToggle.button.Activated:Connect(function()
+	setToggle("autoSteal", not autoStealEnabled)
+end)
+infiniteJumpToggle.button.Activated:Connect(function()
+	setToggle("infiniteJump", not infiniteJumpEnabled)
+end)
+kickOnStealToggle.button.Activated:Connect(function()
+	setToggle("kickOnSteal", not kickOnStealEnabled)
 end)
 miniPanelToggle.button.Activated:Connect(function()
 	setToggle("miniPanel", not miniPanelEnabled)
@@ -1206,6 +1435,93 @@ Players.PlayerRemoving:Connect(function()
 	task.defer(refreshMiniPanel)
 end)
 
+--=====================================================================
+-- Auto steal bar (mobile-friendly floating UI)
+--=====================================================================
+stealBar = Instance.new("Frame")
+stealBar.Name = "AutoStealBar"
+stealBar.AnchorPoint = Vector2.new(0.5, 1)
+stealBar.Size = UDim2.new(0, 300, 0, 56)
+stealBar.Position = UDim2.new(0.5, 0, 1, isMobile and -100 or -30)
+stealBar.BackgroundColor3 = Color3.fromRGB(15, 20, 28)
+stealBar.BackgroundTransparency = 0.02
+stealBar.BorderSizePixel = 0
+stealBar.Visible = autoStealEnabled
+stealBar.Parent = screenGui
+Instance.new("UICorner", stealBar).CornerRadius = UDim.new(0, 10)
+
+local stealStroke = Instance.new("UIStroke")
+stealStroke.Color = Color3.fromRGB(80, 200, 235)
+stealStroke.Thickness = 2
+stealStroke.Transparency = 0.2
+stealStroke.Parent = stealBar
+
+local stealTitle = Instance.new("TextLabel")
+stealTitle.Size = UDim2.new(1, -16, 0, 16)
+stealTitle.Position = UDim2.new(0, 8, 0, 4)
+stealTitle.BackgroundTransparency = 1
+stealTitle.Text = "AUTO STEAL"
+stealTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+stealTitle.TextSize = 11
+stealTitle.Font = Enum.Font.GothamBold
+stealTitle.TextXAlignment = Enum.TextXAlignment.Left
+stealTitle.Parent = stealBar
+
+local stealBarStatus = Instance.new("TextLabel")
+stealBarStatus.Name = "Status"
+stealBarStatus.Size = UDim2.new(1, -16, 0, 14)
+stealBarStatus.Position = UDim2.new(0, 8, 0, 20)
+stealBarStatus.BackgroundTransparency = 1
+stealBarStatus.Text = autoStealEnabled and "SEARCHING FOR TARGET..." or ""
+stealBarStatus.TextColor3 = Color3.fromRGB(170, 200, 220)
+stealBarStatus.TextSize = 10
+stealBarStatus.Font = Enum.Font.Gotham
+stealBarStatus.TextXAlignment = Enum.TextXAlignment.Left
+stealBarStatus.TextTruncate = Enum.TextTruncate.AtEnd
+stealBarStatus.Parent = stealBar
+
+local stealBarTrack = Instance.new("Frame")
+stealBarTrack.Name = "Track"
+stealBarTrack.Size = UDim2.new(1, -16, 0, 8)
+stealBarTrack.Position = UDim2.new(0, 8, 1, -12)
+stealBarTrack.BackgroundColor3 = Color3.fromRGB(35, 45, 60)
+stealBarTrack.BorderSizePixel = 0
+stealBarTrack.Parent = stealBar
+Instance.new("UICorner", stealBarTrack).CornerRadius = UDim.new(1, 0)
+
+local stealBarFill = Instance.new("Frame")
+stealBarFill.Name = "Fill"
+stealBarFill.Size = UDim2.new(0, 0, 1, 0)
+stealBarFill.BackgroundColor3 = Color3.fromRGB(80, 200, 235)
+stealBarFill.BorderSizePixel = 0
+stealBarFill.Parent = stealBarTrack
+Instance.new("UICorner", stealBarFill).CornerRadius = UDim.new(1, 0)
+
+local stealFillGradient = Instance.new("UIGradient")
+stealFillGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(80, 200, 235)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(120, 255, 190)),
+})
+stealFillGradient.Parent = stealBarFill
+
+setStealBar = function(progress, text, complete)
+	if not stealBar or not stealBarFill or not stealBarStatus then return end
+	stealBarFill.Size = UDim2.new(math.clamp(progress or 0, 0, 1), 0, 1, 0)
+	stealBarStatus.Text = text or ""
+	stealBarStatus.TextColor3 = complete and Color3.fromRGB(120, 255, 170) or Color3.fromRGB(170, 200, 220)
+	stealBarFill.BackgroundColor3 = complete and Color3.fromRGB(90, 230, 140) or Color3.fromRGB(80, 200, 235)
+end
+
+local function updateStealBarLayout()
+	local camera = workspace.CurrentCamera
+	local vp = camera and camera.ViewportSize or Vector2.new(1280, 720)
+	local width = math.clamp(vp.X * 0.72, 220, 380)
+	stealBar.Size = UDim2.new(0, width, 0, 56)
+	stealBar.Position = UDim2.new(0.5, 0, 1, isMobile and -100 or -30)
+end
+
+updateStealBarLayout()
+
 -- Minimize
 local isMinimized = false
 local expandedSize = controlPanel.Size
@@ -1295,47 +1611,103 @@ task.defer(clampPanel)
 if workspace.CurrentCamera then
 	workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
 		updateScale()
+		updateStealBarLayout()
 		task.defer(clampPanel)
 	end)
 end
 
 -- Dragging (mouse + touch)
 local dragging = false
+local dragInput = nil
 local dragStart = nil
 local startPos = nil
 
+local function updateDrag(input)
+	if not dragStart or not startPos then return end
+	local delta = input.Position - dragStart
+	controlPanel.Position = UDim2.new(
+		startPos.X.Scale,
+		startPos.X.Offset + delta.X,
+		startPos.Y.Scale,
+		startPos.Y.Offset + delta.Y
+	)
+end
+
 titleBar.InputBegan:Connect(function(input)
+	if dragging then return end
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 		dragging = true
+		dragInput = input
 		dragStart = input.Position
 		startPos = controlPanel.Position
-		input.Changed:Connect(function()
-			if input.UserInputState == Enum.UserInputState.End then
-				dragging = false
-				clampPanel()
-			end
-		end)
 	end
 end)
 
 UserInputService.InputChanged:Connect(function(input)
-	if not dragging then return end
-	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-		if not dragStart or not startPos then return end
-		local delta = input.Position - dragStart
-		controlPanel.Position = UDim2.new(
-			startPos.X.Scale,
-			startPos.X.Offset + delta.X,
-			startPos.Y.Scale,
-			startPos.Y.Offset + delta.Y
-		)
+	if not dragging or not dragInput then return end
+
+	local isMouseMove = dragInput.UserInputType == Enum.UserInputType.MouseButton1
+		and input.UserInputType == Enum.UserInputType.MouseMovement
+	local isSameTouch = input == dragInput and input.UserInputType == Enum.UserInputType.Touch
+
+	if isMouseMove or isSameTouch then
+		updateDrag(input)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if not dragging or not dragInput then return end
+
+	local endedMouse = dragInput.UserInputType == Enum.UserInputType.MouseButton1
+		and input.UserInputType == Enum.UserInputType.MouseButton1
+	local endedTouch = input == dragInput and input.UserInputType == Enum.UserInputType.Touch
+
+	if endedMouse or endedTouch then
+		dragging = false
+		dragInput = nil
+		dragStart = nil
+		startPos = nil
+		clampPanel()
 	end
 end)
 
 --=====================================================================
 -- Start
 --=====================================================================
+-- Infinite jump toggle
+UserInputService.JumpRequest:Connect(function()
+	if not infiniteJumpEnabled then return end
+
+	local character = LocalPlayer.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+
+	hrp.AssemblyLinearVelocity = Vector3.new(
+		hrp.AssemblyLinearVelocity.X,
+		50,
+		hrp.AssemblyLinearVelocity.Z
+	)
+end)
+
+RunService.Heartbeat:Connect(function()
+	if not infiniteJumpEnabled then return end
+
+	local character = LocalPlayer.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+
+	if hrp.AssemblyLinearVelocity.Y < -80 then
+		hrp.AssemblyLinearVelocity = Vector3.new(
+			hrp.AssemblyLinearVelocity.X,
+			-80,
+			hrp.AssemblyLinearVelocity.Z
+		)
+	end
+end)
+
 task.spawn(startBaseDefender)
 task.spawn(startAntiTP)
+task.spawn(autoStealLoop)
+task.spawn(startKickOnSteal)
 
 print("Rez's Defender loaded.")
