@@ -1,0 +1,1122 @@
+--=====================================================================
+-- Rez's Defender
+-- Detects who is stealing from your base and punishes them.
+--=====================================================================
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+-- // Services //
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	task.wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+
+-- Forward declaration (created in the GUI section, used by the fallback scanner)
+local screenGui
+
+--=====================================================================
+-- Command sending (remote from the working spam script)
+--=====================================================================
+local ADMIN_UUID = "31e22262-a1a7-4f5f-b66c-551d0b72bbc5"
+
+local function getAdminRemote()
+	local packages = ReplicatedStorage:FindFirstChild("Packages")
+	local net = packages and packages:FindFirstChild("Net")
+	if not net then return nil end
+	local children = net:GetChildren()
+	local remote = children[146]
+	if not (remote and remote:IsA("RemoteFunction")) then
+		remote = children[147]
+	end
+	if remote and remote:IsA("RemoteFunction") then
+		return remote
+	end
+	return nil
+end
+
+local function sendCommand(command, targetPlayer)
+	if not targetPlayer then return end
+	local remote = getAdminRemote()
+	if not remote then
+		warn("Rez's Defender: admin remote not found")
+		return
+	end
+	task.spawn(function()
+		pcall(function()
+			remote:InvokeServer(ADMIN_UUID, targetPlayer, command)
+		end)
+	end)
+end
+
+--=====================================================================
+-- Settings + JSON config
+--=====================================================================
+local CONFIG_FOLDER = "RezDefender"
+local CONFIG_FILE = CONFIG_FOLDER .. "/settings.json"
+
+local spamKickEnabled = false
+local spamNoKickEnabled = false
+local antiTPEnabled = false
+
+local function loadConfig()
+	if not readfile then return end
+	local ok, raw = pcall(function()
+		if isfile and not isfile(CONFIG_FILE) then
+			return nil
+		end
+		return readfile(CONFIG_FILE)
+	end)
+	if not ok or type(raw) ~= "string" or raw == "" then return end
+
+	local ok2, data = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not ok2 or type(data) ~= "table" then return end
+
+	if type(data.spamKickEnabled) == "boolean" then spamKickEnabled = data.spamKickEnabled end
+	if type(data.spamNoKickEnabled) == "boolean" then spamNoKickEnabled = data.spamNoKickEnabled end
+	if type(data.antiTPEnabled) == "boolean" then antiTPEnabled = data.antiTPEnabled end
+end
+
+local function saveConfig()
+	if not writefile then return end
+	local data = {
+		spamKickEnabled = spamKickEnabled,
+		spamNoKickEnabled = spamNoKickEnabled,
+		antiTPEnabled = antiTPEnabled,
+	}
+	pcall(function()
+		if makefolder then
+			pcall(makefolder, CONFIG_FOLDER)
+		end
+		writefile(CONFIG_FILE, HttpService:JSONEncode(data))
+	end)
+end
+
+loadConfig()
+
+--=====================================================================
+-- State
+--=====================================================================
+local punishedPlayers = {}
+local antiTPCooldowns = {}
+local notificationRemote = nil
+-- When the local player gets a steal notification, we briefly treat it as
+-- proof that someone is stealing from THIS player.
+local localStealAlertAt = 0
+local notifiedThiefName = nil
+-- Fallback punishment if balloon/ragdoll are unavailable: every other command.
+local extraCommands = {"rocket", "jail", "inverse", "tiny", "morph", "jumpscare"}
+-- Small grace window so stale/laggy data right after joining or toggling on
+-- can't punish someone before the game has settled.
+local defenseArmedAt = tick() + 5
+
+--=====================================================================
+-- Detection helpers
+--=====================================================================
+local function findMyPlot()
+	local plotsFolder = workspace:FindFirstChild("Plots")
+	if not plotsFolder then return nil end
+
+	for _, plot in pairs(plotsFolder:GetChildren()) do
+		local plotSign = plot:FindFirstChild("PlotSign")
+		if plotSign then
+			local yourBase = plotSign:FindFirstChild("YourBase")
+			if yourBase and yourBase:IsA("BillboardGui") and yourBase.Enabled then
+				return plot
+			end
+		end
+	end
+
+	local playerName = LocalPlayer.Name
+	for _, plot in pairs(plotsFolder:GetChildren()) do
+		if string.find(plot.Name, playerName, 1, true) then
+			return plot
+		end
+		local owner = plot:FindFirstChild("Owner")
+		if owner and owner.Value == LocalPlayer then
+			return plot
+		end
+	end
+
+	local character = LocalPlayer.Character
+	if character then
+		local hrp = character:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			for _, plot in pairs(plotsFolder:GetChildren()) do
+				local plotPart = plot:FindFirstChild("PlotPart") or plot:FindFirstChild("Base")
+				if plotPart and plotPart:IsA("BasePart") then
+					if (hrp.Position - plotPart.Position).Magnitude < 100 then
+						return plot
+					end
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function getPlotPosition(myPlot)
+	myPlot = myPlot or findMyPlot()
+	if not myPlot then return nil end
+
+	local okPivot, pivot = pcall(function()
+		return myPlot:GetPivot().Position
+	end)
+	local plotPosition = okPivot and pivot or nil
+
+	local decorations = myPlot:FindFirstChild("Decorations")
+	if decorations then
+		local model = decorations:FindFirstChild("Model")
+		if model then
+			local okDecor, decorPivot = pcall(function()
+				return model:GetPivot().Position
+			end)
+			if okDecor and decorPivot then
+				plotPosition = decorPivot
+			end
+		end
+	end
+
+	return plotPosition
+end
+
+local function getPlayersInMyPlot(myPlot)
+	myPlot = myPlot or findMyPlot()
+	if not myPlot then return {} end
+
+	local plotPosition = getPlotPosition(myPlot)
+	if not plotPosition then return {} end
+
+	local result = {}
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer and player.Character then
+			local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+			if hrp and (hrp.Position - plotPosition).Magnitude < 120 then
+				table.insert(result, player)
+			end
+		end
+	end
+	return result
+end
+
+local function findPlayerByName(name)
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player.Name == name then
+			return player
+		end
+	end
+	return nil
+end
+
+-- The game flags thieves with these attributes. Only players the game
+-- actually flags are ever punished, so nobody random gets hit.
+local STEALING_ATTRS = {"StealingPlayer", "Stealing"}
+
+local function isStealing(player)
+	if not player then return false end
+
+	for _, attr in ipairs(STEALING_ATTRS) do
+		if player:GetAttribute(attr) == true then
+			return true
+		end
+	end
+
+	local character = player.Character
+	if character then
+		for _, attr in ipairs(STEALING_ATTRS) do
+			if character:GetAttribute(attr) == true then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local kickCommandChecked = false
+local kickCommandAvailable = false
+
+local function canKick()
+	if not kickCommandChecked then
+		kickCommandChecked = true
+		pcall(function()
+			local datas = ReplicatedStorage:FindFirstChild("Datas")
+			local adminCommands = datas and datas:FindFirstChild("AdminCommands")
+			kickCommandAvailable = adminCommands ~= nil and adminCommands:FindFirstChild("kick") ~= nil
+		end)
+	end
+	return kickCommandAvailable
+end
+
+local function podiumPosition(podium)
+	local ok, position = pcall(function()
+		local base = podium:FindFirstChild("Base")
+		local spawn = base and base:FindFirstChild("Spawn")
+		local attachment = spawn and spawn:FindFirstChild("PromptAttachment")
+		if attachment then
+			return attachment.WorldPosition
+		end
+		return podium:GetPivot().Position
+	end)
+	return ok and position or nil
+end
+
+-- Every brainrot podium in the local player's plot.
+local function getMyBrainrotPositions(myPlot)
+	local positions = {}
+	if not myPlot then return positions end
+
+	local animals = myPlot:FindFirstChild("AnimalPodiums")
+	if not animals then return positions end
+
+	for _, podium in ipairs(animals:GetChildren()) do
+		local position = podiumPosition(podium)
+		if position then
+			table.insert(positions, position)
+		end
+	end
+
+	return positions
+end
+
+local function isStealState(prompt)
+	local state = prompt:GetAttribute("State")
+	return type(state) == "string" and string.find(string.lower(state), "steal", 1, true) ~= nil
+end
+
+-- The podiums in the local player's plot the game currently marks as "Steal".
+local function getLocalStealPoints(myPlot)
+	local points = {}
+	if not myPlot then return points end
+
+	local animals = myPlot:FindFirstChild("AnimalPodiums")
+	if not animals then return points end
+
+	for _, podium in ipairs(animals:GetChildren()) do
+		local ok, position = pcall(function()
+			for _, object in ipairs(podium:GetDescendants()) do
+				if object:IsA("ProximityPrompt") and isStealState(object) then
+					local parent = object.Parent
+					if parent and parent:IsA("Attachment") then
+						return parent.WorldPosition
+					elseif parent and parent:IsA("BasePart") then
+						return parent.Position
+					end
+				end
+			end
+			return nil
+		end)
+
+		if ok and position then
+			table.insert(points, position)
+		end
+	end
+
+	return points
+end
+
+-- Only returns a player who is stealing from THIS player's plot.
+-- Someone stealing from another player is not at our brainrots, so ignored.
+local function identifyThief(myPlot)
+	myPlot = myPlot or findMyPlot()
+	if not myPlot then return nil end
+
+	-- If a steal notification named a player, that is our thief.
+	if notifiedThiefName and (tick() - localStealAlertAt) <= 5 then
+		local hintedPlayer = findPlayerByName(notifiedThiefName)
+		if hintedPlayer and isStealing(hintedPlayer) then
+			return hintedPlayer
+		end
+	end
+
+	local stealPoints = getLocalStealPoints(myPlot)
+	local recentAlert = (tick() - localStealAlertAt) <= 5
+
+	if #stealPoints > 0 or recentAlert then
+		-- If we know the exact brainrot being stolen, only check that spot.
+		-- Otherwise check all of our brainrots.
+		local focusPoints = #stealPoints > 0 and stealPoints or getMyBrainrotPositions(myPlot)
+
+		local nearestFlagged, flaggedDistance = nil, math.huge
+		local nearestPlayer, nearestDistance = nil, math.huge
+
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player ~= LocalPlayer then
+				local character = player.Character
+				local hrp = character and character:FindFirstChild("HumanoidRootPart")
+				if hrp then
+					local flagged = isStealing(player)
+					for _, point in ipairs(focusPoints) do
+						local distance = (hrp.Position - point).Magnitude
+						if distance < nearestDistance then
+							nearestDistance = distance
+							nearestPlayer = player
+						end
+						if flagged and distance < flaggedDistance then
+							flaggedDistance = distance
+							nearestFlagged = player
+						end
+					end
+				end
+			end
+		end
+
+		-- A player the game flags as stealing at one of our brainrots.
+		if nearestFlagged and flaggedDistance <= 30 then
+			return nearestFlagged
+		end
+
+		-- The game confirmed our brainrot is being stolen: use the closest
+		-- player at that exact brainrot (covers a delayed steal flag).
+		if #stealPoints > 0 and nearestPlayer and nearestDistance <= 20 then
+			return nearestPlayer
+		end
+
+		-- Notification path: closest player standing on one of our brainrots.
+		if recentAlert and nearestPlayer and nearestDistance <= 12 then
+			return nearestPlayer
+		end
+	end
+
+	-- Fallback: the game flags this player as stealing and they are physically
+	-- inside the local player's plot. Players stealing elsewhere are outside.
+	local hitbox = myPlot:FindFirstChild("StealHitbox", true)
+	local plotPosition = getPlotPosition(myPlot)
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer and isStealing(player) then
+			local character = player.Character
+			local hrp = character and character:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				local inside = false
+
+				if hitbox and hitbox:IsA("BasePart") then
+					local rel = hitbox.CFrame:PointToObjectSpace(hrp.Position)
+					inside = math.abs(rel.X) <= hitbox.Size.X * 0.5
+						and math.abs(rel.Z) <= hitbox.Size.Z * 0.5
+				end
+
+				if not inside and plotPosition then
+					inside = (hrp.Position - plotPosition).Magnitude <= 60
+				end
+
+				if inside then
+					return player
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function isStealingFromMyPlot(player, myPlot)
+	myPlot = myPlot or findMyPlot()
+	if not myPlot or not player then return false end
+
+	local character = player.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return false end
+
+	local stealPoints = getLocalStealPoints(myPlot)
+	local recentAlert = (tick() - localStealAlertAt) <= 5
+
+	if #stealPoints > 0 or recentAlert then
+		local focusPoints = #stealPoints > 0 and stealPoints or getMyBrainrotPositions(myPlot)
+		local limit = isStealing(player) and 30 or 15
+
+		for _, point in ipairs(focusPoints) do
+			if (hrp.Position - point).Magnitude <= limit then
+				return true
+			end
+		end
+	end
+
+	-- Fallback: flagged as stealing and physically inside this plot.
+	if isStealing(player) then
+		local hitbox = myPlot:FindFirstChild("StealHitbox", true)
+		if hitbox and hitbox:IsA("BasePart") then
+			local rel = hitbox.CFrame:PointToObjectSpace(hrp.Position)
+			if math.abs(rel.X) <= hitbox.Size.X * 0.5 and math.abs(rel.Z) <= hitbox.Size.Z * 0.5 then
+				return true
+			end
+		end
+
+		local plotPosition = getPlotPosition(myPlot)
+		if plotPosition and (hrp.Position - plotPosition).Magnitude <= 60 then
+			return true
+		end
+	end
+
+	return false
+end
+
+-- The game shows a visible "Timer" under each admin command while it is on
+-- cooldown. Use that to decide which punishment to send.
+local function isCommandOnCooldown(cmdName)
+	local ok, onCooldown = pcall(function()
+		local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+		local adminGui = playerGui and playerGui:FindFirstChild("AdminPanel")
+		local panel = adminGui and adminGui:FindFirstChild("AdminPanel")
+		local content = panel and panel:FindFirstChild("Content")
+		local scrolling = content and content:FindFirstChild("ScrollingFrame")
+		local cmd = scrolling and scrolling:FindFirstChild(cmdName)
+		local timer = cmd and cmd:FindFirstChild("Timer")
+		return timer ~= nil and timer.Visible == true
+	end)
+	return ok and onCooldown == true
+end
+
+--=====================================================================
+-- Punishment
+--=====================================================================
+local function executeDefense(targetPlayerName, shouldKick)
+	if tick() < defenseArmedAt then return end
+	if not targetPlayerName or targetPlayerName == LocalPlayer.Name then return end
+	if shouldKick and not spamKickEnabled then return end
+	if not shouldKick and not spamNoKickEnabled then return end
+	if punishedPlayers[targetPlayerName] then return end
+
+	local targetPlayer = findPlayerByName(targetPlayerName)
+	if not targetPlayer then return end
+
+	punishedPlayers[targetPlayerName] = true
+	task.delay(10, function()
+		punishedPlayers[targetPlayerName] = nil
+	end)
+
+	-- Balloon if it's ready; if balloon is on cooldown, ragdoll instead;
+	-- if both are cooling down, run every other command left.
+	if not isCommandOnCooldown("balloon") then
+		sendCommand("balloon", targetPlayer)
+	elseif not isCommandOnCooldown("ragdoll") then
+		sendCommand("ragdoll", targetPlayer)
+	else
+		for _, cmd in ipairs(extraCommands) do
+			sendCommand(cmd, targetPlayer)
+			task.wait(0.03)
+		end
+	end
+
+	if shouldKick and canKick() then
+		task.wait(0.1)
+		sendCommand("kick", targetPlayer)
+	end
+end
+
+local function executeAntiTP(targetPlayerName)
+	if tick() < defenseArmedAt then return end
+	if not antiTPEnabled then return end
+	if antiTPCooldowns[targetPlayerName] then return end
+
+	antiTPCooldowns[targetPlayerName] = true
+	task.delay(3, function()
+		antiTPCooldowns[targetPlayerName] = nil
+	end)
+
+	local targetPlayer = findPlayerByName(targetPlayerName)
+	if not targetPlayer then
+		antiTPCooldowns[targetPlayerName] = nil
+		return
+	end
+
+	sendCommand("balloon", targetPlayer)
+	task.wait(0.02)
+	sendCommand("jail", targetPlayer)
+end
+
+--=====================================================================
+-- Base Defender: detects who is stealing from you
+--=====================================================================
+local function startBaseDefender()
+	local myPlot = nil
+
+	-- Keep looking for the plot in the background so joining doesn't block us
+	task.spawn(function()
+		while screenGui and screenGui.Parent do
+			if not myPlot or not myPlot.Parent then
+				myPlot = findMyPlot()
+			end
+			task.wait(1)
+		end
+	end)
+
+	-- Resolve the notification remote used to detect stealing
+	if not notificationRemote then
+		for _ = 1, 20 do
+			local packages = ReplicatedStorage:FindFirstChild("Packages")
+			local net = packages and packages:FindFirstChild("Net")
+			if net then
+				local obj = net:FindFirstChild("RE/NotificationService/Notify")
+				if obj and obj:IsA("RemoteEvent") then
+					notificationRemote = obj
+					break
+				end
+			end
+			task.wait(0.5)
+		end
+	end
+
+	if notificationRemote then
+		notificationRemote.OnClientEvent:Connect(function(...)
+			-- Notifications can come as one string, multiple arguments, or a
+			-- table payload. Flatten all of it to text.
+			local function flatten(value)
+				if type(value) == "string" then
+					return value
+				end
+				if type(value) == "table" then
+					local parts = {}
+					for _, entry in pairs(value) do
+						table.insert(parts, flatten(entry))
+					end
+					return table.concat(parts, " ")
+				end
+				return ""
+			end
+
+			local message = ""
+			for _, value in ipairs({...}) do
+				message = message .. " " .. flatten(value)
+			end
+
+			local lower = message:lower()
+			if not (lower:find("steal", 1, true) or lower:find("stol", 1, true) or lower:find("robb", 1, true)) then
+				return
+			end
+			if not spamKickEnabled and not spamNoKickEnabled then return end
+
+			localStealAlertAt = tick()
+
+			-- If the message names a player, remember them as the thief.
+			notifiedThiefName = nil
+			for _, player in ipairs(Players:GetPlayers()) do
+				if player ~= LocalPlayer and string.find(lower, string.lower(player.Name), 1, true) then
+					notifiedThiefName = player.Name
+					break
+				end
+			end
+
+			task.spawn(function()
+				task.wait(0.1)
+				if not myPlot or not myPlot.Parent then
+					myPlot = findMyPlot()
+				end
+				-- identifyThief only returns someone stealing from this plot,
+				-- so players robbing each other are never touched.
+				local thief = identifyThief(myPlot)
+				if thief then
+					executeDefense(thief.Name, spamKickEnabled)
+				end
+			end)
+		end)
+	end
+
+	-- Attribute watcher: only punishes players stealing from this plot
+	task.spawn(function()
+		while screenGui and screenGui.Parent do
+			task.wait(0.1)
+			if spamKickEnabled or spamNoKickEnabled then
+				if not myPlot or not myPlot.Parent then
+					myPlot = findMyPlot()
+				end
+				local thief = identifyThief(myPlot)
+				if thief then
+					task.spawn(executeDefense, thief.Name, spamKickEnabled)
+				end
+			end
+		end
+	end)
+end
+
+--=====================================================================
+-- Anti-TP: watches for players sneaking around your items
+--=====================================================================
+local function startAntiTP()
+	task.spawn(function()
+		local myPlot = nil
+		local myDecorations = nil
+		local myAnimals = nil
+		local detectedPlayers = {}
+
+		while task.wait(0.2) do
+			if antiTPEnabled then
+				if not myPlot or not myPlot.Parent then
+					myPlot = findMyPlot()
+					myDecorations = nil
+					myAnimals = nil
+				end
+
+				if myPlot then
+					if not myDecorations then
+						myDecorations = myPlot:FindFirstChild("Decorations")
+					end
+					if not myAnimals then
+						myAnimals = myPlot:FindFirstChild("AnimalPodiums")
+					end
+
+					for _, player in ipairs(getPlayersInMyPlot(myPlot)) do
+						local character = player.Character
+						local hrp = character and character:FindFirstChild("HumanoidRootPart")
+						if hrp and isStealingFromMyPlot(player, myPlot) then
+							local tooClose = false
+
+							if myDecorations then
+								local decorModel = myDecorations:FindFirstChild("Model")
+								if decorModel then
+									local okDecor, decorPivot = pcall(function()
+										return decorModel:GetPivot().Position
+									end)
+									if okDecor and decorPivot then
+										local dist = (hrp.Position - decorPivot).Magnitude
+										if dist < 20 then
+											tooClose = true
+										end
+									end
+								end
+							end
+
+							if myAnimals and not tooClose then
+								for _, animalPodium in ipairs(myAnimals:GetChildren()) do
+									local okAnimal, animalPivot = pcall(function()
+										return animalPodium:GetPivot().Position
+									end)
+									if okAnimal and animalPivot and (hrp.Position - animalPivot).Magnitude < 18 then
+										tooClose = true
+										break
+									end
+								end
+							end
+
+							if tooClose and not detectedPlayers[player.Name] then
+								detectedPlayers[player.Name] = true
+								task.spawn(executeAntiTP, player.Name)
+								task.delay(2, function()
+									detectedPlayers[player.Name] = nil
+								end)
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+end
+
+--=====================================================================
+-- GUI
+--=====================================================================
+screenGui = Instance.new("ScreenGui")
+screenGui.Name = "RezDefender"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+-- Main panel
+local controlPanel = Instance.new("Frame")
+controlPanel.Name = "ControlPanel"
+controlPanel.Size = UDim2.new(0, 246, 0, 224)
+controlPanel.Position = UDim2.new(1, -260, 0, 12)
+controlPanel.BackgroundColor3 = Color3.fromRGB(15, 20, 28)
+controlPanel.BackgroundTransparency = 0.005
+controlPanel.BorderSizePixel = 0
+controlPanel.Active = true
+controlPanel.Parent = screenGui
+
+Instance.new("UICorner", controlPanel).CornerRadius = UDim.new(0, 12)
+
+local panelStroke = Instance.new("UIStroke")
+panelStroke.Color = Color3.fromRGB(255, 255, 255)
+panelStroke.Thickness = 3.2
+panelStroke.Transparency = 0
+panelStroke.Parent = controlPanel
+
+TweenService:Create(panelStroke, TweenInfo.new(2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+	Transparency = 0.6,
+	Thickness = 2.5,
+}):Play()
+
+-- Title bar
+local titleBar = Instance.new("Frame")
+titleBar.Name = "TitleBar"
+titleBar.Size = UDim2.new(1, 0, 0, 35)
+titleBar.BackgroundColor3 = Color3.fromRGB(25, 35, 48)
+titleBar.BorderSizePixel = 0
+titleBar.Parent = controlPanel
+Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 12)
+
+local titleBarGradient = Instance.new("UIGradient")
+titleBarGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(45, 60, 85)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(60, 75, 95)),
+})
+titleBarGradient.Rotation = 45
+titleBarGradient.Parent = titleBar
+
+local panelTitle = Instance.new("TextLabel")
+panelTitle.Size = UDim2.new(1, -65, 0, 35)
+panelTitle.Position = UDim2.new(0, 12, 0, 0)
+panelTitle.BackgroundTransparency = 1
+panelTitle.Text = "REZ'S DEFENDER"
+panelTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+panelTitle.TextSize = 14
+panelTitle.Font = Enum.Font.GothamBold
+panelTitle.TextXAlignment = Enum.TextXAlignment.Left
+panelTitle.Parent = titleBar
+
+local textGradient = Instance.new("UIGradient")
+textGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(140, 140, 140)),
+	ColorSequenceKeypoint.new(0.2, Color3.fromRGB(255, 255, 255)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(160, 160, 160)),
+	ColorSequenceKeypoint.new(0.8, Color3.fromRGB(255, 255, 255)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(140, 140, 140)),
+})
+textGradient.Parent = panelTitle
+
+task.spawn(function()
+	while screenGui and screenGui.Parent do
+		textGradient.Rotation = 25
+		textGradient.Offset = Vector2.new(-1, 0)
+		local anim = TweenService:Create(textGradient, TweenInfo.new(4, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+			Offset = Vector2.new(1, 0),
+		})
+		anim:Play()
+		anim.Completed:Wait()
+		task.wait(0.5)
+	end
+end)
+
+-- Minimize button
+local minimizeButton = Instance.new("TextButton")
+minimizeButton.Size = UDim2.new(0, 24, 0, 24)
+minimizeButton.Position = UDim2.new(1, -54, 0, 5.5)
+minimizeButton.BackgroundColor3 = Color3.fromRGB(80, 120, 180)
+minimizeButton.Text = "─"
+minimizeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+minimizeButton.TextSize = 14
+minimizeButton.Font = Enum.Font.GothamBold
+minimizeButton.Parent = titleBar
+Instance.new("UICorner", minimizeButton).CornerRadius = UDim.new(0, 6)
+
+-- Close button (hides panel, shows tray button)
+local closeButton = Instance.new("TextButton")
+closeButton.Size = UDim2.new(0, 24, 0, 24)
+closeButton.Position = UDim2.new(1, -26, 0, 5.5)
+closeButton.BackgroundColor3 = Color3.fromRGB(200, 70, 85)
+closeButton.Text = "×"
+closeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeButton.TextSize = 18
+closeButton.Font = Enum.Font.GothamBold
+closeButton.Parent = titleBar
+Instance.new("UICorner", closeButton).CornerRadius = UDim.new(0, 6)
+
+minimizeButton.MouseEnter:Connect(function()
+	TweenService:Create(minimizeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(100, 140, 200)}):Play()
+end)
+minimizeButton.MouseLeave:Connect(function()
+	TweenService:Create(minimizeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(80, 120, 180)}):Play()
+end)
+closeButton.MouseEnter:Connect(function()
+	TweenService:Create(closeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(220, 90, 105)}):Play()
+end)
+closeButton.MouseLeave:Connect(function()
+	TweenService:Create(closeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(200, 70, 85)}):Play()
+end)
+
+-- Content
+local contentContainer = Instance.new("Frame")
+contentContainer.Name = "ContentContainer"
+contentContainer.Size = UDim2.new(1, -16, 1, -43)
+contentContainer.Position = UDim2.new(0, 8, 0, 39)
+contentContainer.BackgroundTransparency = 1
+contentContainer.Parent = controlPanel
+
+-- Toggle builder
+local TOGGLES = {}
+
+local function createToggleButton(text, yPos, enabled, onColor, key)
+	local button = Instance.new("TextButton")
+	button.Size = UDim2.new(1, 0, 0, 52)
+	button.Position = UDim2.new(0, 0, 0, yPos)
+	button.BackgroundColor3 = Color3.fromRGB(20, 28, 38)
+	button.BorderSizePixel = 0
+	button.Text = ""
+	button.AutoButtonColor = false
+	button.Parent = contentContainer
+	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 8)
+
+	local btnStroke = Instance.new("UIStroke")
+	btnStroke.Color = enabled and onColor or Color3.fromRGB(50, 60, 75)
+	btnStroke.Thickness = 1.5
+	btnStroke.Transparency = enabled and 0 or 0.5
+	btnStroke.Parent = button
+
+	local btnGradient = Instance.new("UIGradient")
+	btnGradient.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, enabled and onColor or Color3.fromRGB(20, 28, 38)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(20, 28, 38)),
+		ColorSequenceKeypoint.new(1, enabled and onColor or Color3.fromRGB(20, 28, 38)),
+	})
+	btnGradient.Transparency = NumberSequence.new(0.85)
+	btnGradient.Rotation = 90
+	btnGradient.Parent = button
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, -62, 1, 0)
+	label.Position = UDim2.new(0, 10, 0, 0)
+	label.BackgroundTransparency = 1
+	label.Text = text
+	label.TextColor3 = enabled and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(160, 170, 185)
+	label.TextSize = 11
+	label.Font = Enum.Font.GothamBold
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.TextWrapped = true
+	label.Parent = button
+
+	local switchBG = Instance.new("Frame")
+	switchBG.Size = UDim2.new(0, 42, 0, 22)
+	switchBG.Position = UDim2.new(1, -46, 0.5, -11)
+	switchBG.BackgroundColor3 = enabled and onColor or Color3.fromRGB(35, 45, 60)
+	switchBG.BorderSizePixel = 0
+	switchBG.Parent = button
+	Instance.new("UICorner", switchBG).CornerRadius = UDim.new(1, 0)
+
+	local slider = Instance.new("Frame")
+	slider.Size = UDim2.new(0, 16, 0, 16)
+	slider.Position = enabled and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
+	slider.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	slider.BorderSizePixel = 0
+	slider.Parent = switchBG
+	Instance.new("UICorner", slider).CornerRadius = UDim.new(1, 0)
+
+	button.MouseEnter:Connect(function()
+		TweenService:Create(button, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(25, 33, 43)}):Play()
+	end)
+	button.MouseLeave:Connect(function()
+		TweenService:Create(button, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(20, 28, 38)}):Play()
+	end)
+
+	local record = {
+		key = key,
+		button = button,
+		stroke = btnStroke,
+		bg = switchBG,
+		slider = slider,
+		label = label,
+		gradient = btnGradient,
+		onColor = onColor,
+	}
+	TOGGLES[key] = record
+	return record
+end
+
+local function applyToggleVisual(rec, on)
+	if not rec then return end
+
+	local ti = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local color = on and rec.onColor or Color3.fromRGB(35, 45, 60)
+	local strokeColor = on and rec.onColor or Color3.fromRGB(50, 60, 75)
+	local sliderPos = on and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
+	local labelColor = on and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(160, 170, 185)
+
+	TweenService:Create(rec.stroke, ti, {Color = strokeColor, Transparency = on and 0 or 0.5}):Play()
+	TweenService:Create(rec.bg, ti, {BackgroundColor3 = color}):Play()
+	TweenService:Create(rec.slider, ti, {Position = sliderPos}):Play()
+	TweenService:Create(rec.label, ti, {TextColor3 = labelColor}):Play()
+
+	rec.gradient.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, on and rec.onColor or Color3.fromRGB(20, 28, 38)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(20, 28, 38)),
+		ColorSequenceKeypoint.new(1, on and rec.onColor or Color3.fromRGB(20, 28, 38)),
+	})
+end
+
+local function setToggle(key, on)
+	if key == "spamKick" then
+		spamKickEnabled = on
+		if on then
+			spamNoKickEnabled = false
+			applyToggleVisual(TOGGLES.spamNoKick, false)
+			defenseArmedAt = tick() + 2
+		end
+	elseif key == "spamNoKick" then
+		spamNoKickEnabled = on
+		if on then
+			spamKickEnabled = false
+			applyToggleVisual(TOGGLES.spamKick, false)
+			defenseArmedAt = tick() + 2
+		end
+	elseif key == "antiTP" then
+		antiTPEnabled = on
+		if on then
+			defenseArmedAt = tick() + 2
+		end
+	end
+
+	applyToggleVisual(TOGGLES[key], on)
+	saveConfig()
+end
+
+local kickToggle = createToggleButton("SPAM IF STEALING (KICK)", 0, spamKickEnabled, Color3.fromRGB(200, 80, 100), "spamKick")
+local noKickToggle = createToggleButton("SPAM IF STEALING (NO KICK)", 58, spamNoKickEnabled, Color3.fromRGB(80, 180, 120), "spamNoKick")
+local antiTPToggle = createToggleButton("ANTI-TP SCAM (RECOMMENDED)", 116, antiTPEnabled, Color3.fromRGB(220, 160, 70), "antiTP")
+
+kickToggle.button.Activated:Connect(function()
+	setToggle("spamKick", not spamKickEnabled)
+end)
+noKickToggle.button.Activated:Connect(function()
+	setToggle("spamNoKick", not spamNoKickEnabled)
+end)
+antiTPToggle.button.Activated:Connect(function()
+	setToggle("antiTP", not antiTPEnabled)
+end)
+
+-- Enforce exclusivity if the saved config had both on
+if spamKickEnabled and spamNoKickEnabled then
+	spamNoKickEnabled = false
+	applyToggleVisual(TOGGLES.spamNoKick, false)
+	saveConfig()
+end
+
+-- Minimize
+local isMinimized = false
+local expandedSize = controlPanel.Size
+minimizeButton.Activated:Connect(function()
+	isMinimized = not isMinimized
+	local ti = TweenInfo.new(0.3, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
+	if isMinimized then
+		TweenService:Create(controlPanel, ti, {Size = UDim2.new(0, 246, 0, 35)}):Play()
+		minimizeButton.Text = "□"
+		contentContainer.Visible = false
+	else
+		TweenService:Create(controlPanel, ti, {Size = expandedSize}):Play()
+		minimizeButton.Text = "─"
+		contentContainer.Visible = true
+	end
+end)
+
+-- Tray button (so mobile users can reopen the panel)
+local trayButton = Instance.new("TextButton")
+trayButton.Name = "RezDefenderTray"
+trayButton.AnchorPoint = Vector2.new(1, 0.5)
+trayButton.Size = UDim2.fromOffset(isMobile and 56 or 46, isMobile and 56 or 46)
+trayButton.Position = UDim2.new(1, -14, 0.5, 0)
+trayButton.BackgroundColor3 = Color3.fromRGB(25, 35, 48)
+trayButton.Text = "R"
+trayButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+trayButton.TextSize = 22
+trayButton.Font = Enum.Font.GothamBlack
+trayButton.AutoButtonColor = false
+trayButton.Visible = false
+trayButton.Parent = screenGui
+Instance.new("UICorner", trayButton).CornerRadius = UDim.new(1, 0)
+
+local trayStroke = Instance.new("UIStroke")
+trayStroke.Color = Color3.fromRGB(80, 120, 180)
+trayStroke.Thickness = 2
+trayStroke.Parent = trayButton
+
+closeButton.Activated:Connect(function()
+	controlPanel.Visible = false
+	trayButton.Visible = true
+end)
+
+trayButton.Activated:Connect(function()
+	trayButton.Visible = false
+	controlPanel.Visible = true
+end)
+
+-- Mobile / responsive scaling + clamping
+local uiScale = Instance.new("UIScale")
+uiScale.Parent = controlPanel
+
+local function updateScale()
+	local camera = workspace.CurrentCamera
+	local vp = camera and camera.ViewportSize or Vector2.new(1280, 720)
+	if vp.X < 420 then
+		uiScale.Scale = 0.78
+	elseif vp.X < 600 then
+		uiScale.Scale = 0.9
+	elseif isMobile then
+		uiScale.Scale = 0.95
+	else
+		uiScale.Scale = 1
+	end
+end
+
+local function clampPanel()
+	local camera = workspace.CurrentCamera
+	local vp = camera and camera.ViewportSize or Vector2.new(1280, 720)
+	local size = controlPanel.AbsoluteSize
+	local pos = controlPanel.Position
+	local x = pos.X.Scale * vp.X + pos.X.Offset
+	local y = pos.Y.Scale * vp.Y + pos.Y.Offset
+	x = math.clamp(x, 0, math.max(0, vp.X - size.X))
+	y = math.clamp(y, 0, math.max(0, vp.Y - size.Y))
+	controlPanel.Position = UDim2.fromOffset(x, y)
+end
+
+updateScale()
+task.defer(clampPanel)
+
+if workspace.CurrentCamera then
+	workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+		updateScale()
+		task.defer(clampPanel)
+	end)
+end
+
+-- Dragging (mouse + touch)
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+titleBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = controlPanel.Position
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+				clampPanel()
+			end
+		end)
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if not dragging then return end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		if not dragStart or not startPos then return end
+		local delta = input.Position - dragStart
+		controlPanel.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+--=====================================================================
+-- Start
+--=====================================================================
+task.spawn(startBaseDefender)
+task.spawn(startAntiTP)
+
+print("Rez's Defender loaded.")
