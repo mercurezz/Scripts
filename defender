@@ -22,8 +22,10 @@ end
 
 local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 
--- Forward declaration (created in the GUI section, used by the fallback scanner)
+-- Forward declarations (created in the GUI section)
 local screenGui
+local miniPanel
+local clampPanel
 
 --=====================================================================
 -- Command sending (remote from the working spam script)
@@ -68,6 +70,7 @@ local CONFIG_FILE = CONFIG_FOLDER .. "/settings.json"
 local spamKickEnabled = false
 local spamNoKickEnabled = false
 local antiTPEnabled = false
+local miniPanelEnabled = false
 
 local function loadConfig()
 	if not readfile then return end
@@ -87,6 +90,7 @@ local function loadConfig()
 	if type(data.spamKickEnabled) == "boolean" then spamKickEnabled = data.spamKickEnabled end
 	if type(data.spamNoKickEnabled) == "boolean" then spamNoKickEnabled = data.spamNoKickEnabled end
 	if type(data.antiTPEnabled) == "boolean" then antiTPEnabled = data.antiTPEnabled end
+	if type(data.miniPanelEnabled) == "boolean" then miniPanelEnabled = data.miniPanelEnabled end
 end
 
 local function saveConfig()
@@ -95,6 +99,7 @@ local function saveConfig()
 		spamKickEnabled = spamKickEnabled,
 		spamNoKickEnabled = spamNoKickEnabled,
 		antiTPEnabled = antiTPEnabled,
+		miniPanelEnabled = miniPanelEnabled,
 	}
 	pcall(function()
 		if makefolder then
@@ -539,6 +544,53 @@ local function executeAntiTP(targetPlayerName)
 end
 
 --=====================================================================
+-- Manual player spam (mobile panel)
+--=====================================================================
+-- First click sends tiny, rocket and inverse. If all three are cooling
+-- down (for example after spamming another player), fall back to every
+-- available punishment command instead.
+local SPAM_PRIMARY = {"tiny", "rocket", "inverse"}
+local SPAM_ALL = {"tiny", "rocket", "inverse", "balloon", "ragdoll", "jail", "morph", "jumpscare", "kick"}
+
+-- Local short cooldown so rapid taps on different players still skip the
+-- commands we just sent, even if the admin panel timers lag behind.
+local spamLocalCooldowns = {}
+local SPAM_LOCAL_COOLDOWN = 1.5
+
+local function spamCommandOnCooldown(cmdName)
+	local sentAt = spamLocalCooldowns[cmdName]
+	if sentAt and (tick() - sentAt) < SPAM_LOCAL_COOLDOWN then
+		return true
+	end
+	return isCommandOnCooldown(cmdName)
+end
+
+local function spamPlayer(player)
+	if not player or player == LocalPlayer then return end
+
+	local commands = {}
+	for _, cmd in ipairs(SPAM_PRIMARY) do
+		if not spamCommandOnCooldown(cmd) then
+			table.insert(commands, cmd)
+		end
+	end
+
+	if #commands == 0 then
+		for _, cmd in ipairs(SPAM_ALL) do
+			if (cmd ~= "kick" or canKick()) and not spamCommandOnCooldown(cmd) then
+				table.insert(commands, cmd)
+			end
+		end
+	end
+
+	for _, cmd in ipairs(commands) do
+		sendCommand(cmd, player)
+		spamLocalCooldowns[cmd] = tick()
+		task.wait(0.03)
+	end
+end
+
+--=====================================================================
 -- Base Defender: detects who is stealing from you
 --=====================================================================
 local function startBaseDefender()
@@ -728,7 +780,7 @@ screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 -- Main panel
 local controlPanel = Instance.new("Frame")
 controlPanel.Name = "ControlPanel"
-controlPanel.Size = UDim2.new(0, 246, 0, 224)
+controlPanel.Size = UDim2.new(0, 246, 0, 282)
 controlPanel.Position = UDim2.new(1, -260, 0, 12)
 controlPanel.BackgroundColor3 = Color3.fromRGB(15, 20, 28)
 controlPanel.BackgroundTransparency = 0.005
@@ -965,6 +1017,14 @@ local function setToggle(key, on)
 		if on then
 			defenseArmedAt = tick() + 2
 		end
+	elseif key == "miniPanel" then
+		miniPanelEnabled = on
+		if miniPanel then
+			miniPanel.Visible = on
+		end
+		if clampPanel then
+			task.defer(clampPanel)
+		end
 	end
 
 	applyToggleVisual(TOGGLES[key], on)
@@ -974,6 +1034,7 @@ end
 local kickToggle = createToggleButton("SPAM IF STEALING (KICK)", 0, spamKickEnabled, Color3.fromRGB(200, 80, 100), "spamKick")
 local noKickToggle = createToggleButton("SPAM IF STEALING (NO KICK)", 58, spamNoKickEnabled, Color3.fromRGB(80, 180, 120), "spamNoKick")
 local antiTPToggle = createToggleButton("ANTI-TP SCAM (RECOMMENDED)", 116, antiTPEnabled, Color3.fromRGB(220, 160, 70), "antiTP")
+local miniPanelToggle = createToggleButton("PLAYER SPAM PANEL (MOBILE)", 174, miniPanelEnabled, Color3.fromRGB(150, 110, 235), "miniPanel")
 
 kickToggle.button.Activated:Connect(function()
 	setToggle("spamKick", not spamKickEnabled)
@@ -984,6 +1045,9 @@ end)
 antiTPToggle.button.Activated:Connect(function()
 	setToggle("antiTP", not antiTPEnabled)
 end)
+miniPanelToggle.button.Activated:Connect(function()
+	setToggle("miniPanel", not miniPanelEnabled)
+end)
 
 -- Enforce exclusivity if the saved config had both on
 if spamKickEnabled and spamNoKickEnabled then
@@ -991,6 +1055,156 @@ if spamKickEnabled and spamNoKickEnabled then
 	applyToggleVisual(TOGGLES.spamNoKick, false)
 	saveConfig()
 end
+
+--=====================================================================
+-- Player spam mini panel (below the main panel, sized for mobile)
+--=====================================================================
+miniPanel = Instance.new("Frame")
+miniPanel.Name = "PlayerSpamPanel"
+miniPanel.Size = UDim2.new(1, 0, 0, 210)
+miniPanel.Position = UDim2.new(0, 0, 1, 8)
+miniPanel.BackgroundColor3 = Color3.fromRGB(15, 20, 28)
+miniPanel.BackgroundTransparency = 0.005
+miniPanel.BorderSizePixel = 0
+miniPanel.Visible = miniPanelEnabled
+miniPanel.Parent = controlPanel
+Instance.new("UICorner", miniPanel).CornerRadius = UDim.new(0, 12)
+
+local miniStroke = Instance.new("UIStroke")
+miniStroke.Color = Color3.fromRGB(150, 110, 235)
+miniStroke.Thickness = 2.4
+miniStroke.Transparency = 0.15
+miniStroke.Parent = miniPanel
+
+local miniTitleBar = Instance.new("Frame")
+miniTitleBar.Size = UDim2.new(1, 0, 0, 30)
+miniTitleBar.BackgroundColor3 = Color3.fromRGB(25, 35, 48)
+miniTitleBar.BorderSizePixel = 0
+miniTitleBar.Parent = miniPanel
+Instance.new("UICorner", miniTitleBar).CornerRadius = UDim.new(0, 12)
+
+local miniTitle = Instance.new("TextLabel")
+miniTitle.Size = UDim2.new(1, -12, 1, 0)
+miniTitle.Position = UDim2.new(0, 10, 0, 0)
+miniTitle.BackgroundTransparency = 1
+miniTitle.Text = "PLAYER SPAM"
+miniTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+miniTitle.TextSize = 12
+miniTitle.Font = Enum.Font.GothamBold
+miniTitle.TextXAlignment = Enum.TextXAlignment.Left
+miniTitle.Parent = miniTitleBar
+
+local miniScroll = Instance.new("ScrollingFrame")
+miniScroll.Name = "PlayerList"
+miniScroll.Size = UDim2.new(1, -12, 1, -38)
+miniScroll.Position = UDim2.new(0, 6, 0, 34)
+miniScroll.BackgroundTransparency = 1
+miniScroll.BorderSizePixel = 0
+miniScroll.ScrollBarThickness = 4
+miniScroll.ScrollBarImageColor3 = Color3.fromRGB(150, 110, 235)
+miniScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+miniScroll.Parent = miniPanel
+
+local miniLayout = Instance.new("UIListLayout")
+miniLayout.Padding = UDim.new(0, 4)
+miniLayout.SortOrder = Enum.SortOrder.LayoutOrder
+miniLayout.Parent = miniScroll
+
+local function createPlayerRow(player, order)
+	local row = Instance.new("Frame")
+	row.Name = "Player_" .. player.Name
+	row.Size = UDim2.new(1, -4, 0, 34)
+	row.BackgroundColor3 = Color3.fromRGB(22, 29, 40)
+	row.BackgroundTransparency = 0.05
+	row.BorderSizePixel = 0
+	row.LayoutOrder = order
+	row.Parent = miniScroll
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
+
+	local avatar = Instance.new("ImageLabel")
+	avatar.Name = "Avatar"
+	avatar.Size = UDim2.new(0, 26, 0, 26)
+	avatar.Position = UDim2.new(0, 4, 0.5, -13)
+	avatar.BackgroundColor3 = Color3.fromRGB(35, 45, 60)
+	avatar.BorderSizePixel = 0
+	avatar.Image = "rbxthumb://type=AvatarHeadShot&id=" .. tostring(player.UserId) .. "&w=48&h=48"
+	avatar.Parent = row
+	Instance.new("UICorner", avatar).CornerRadius = UDim.new(1, 0)
+
+	local nameLabel = Instance.new("TextLabel")
+	nameLabel.Size = UDim2.new(1, -130, 1, 0)
+	nameLabel.Position = UDim2.new(0, 36, 0, 0)
+	nameLabel.BackgroundTransparency = 1
+	nameLabel.Text = player.DisplayName ~= "" and player.DisplayName or player.Name
+	nameLabel.TextColor3 = Color3.fromRGB(235, 240, 250)
+	nameLabel.TextSize = 12
+	nameLabel.Font = Enum.Font.Gotham
+	nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+	nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	nameLabel.Parent = row
+
+	local spamButton = Instance.new("TextButton")
+	spamButton.Name = "SpamButton"
+	spamButton.Size = UDim2.new(0, 82, 0, 26)
+	spamButton.Position = UDim2.new(1, -86, 0.5, -13)
+	spamButton.BackgroundColor3 = Color3.fromRGB(205, 55, 70)
+	spamButton.Text = "⚡ SPAM"
+	spamButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	spamButton.TextSize = 11
+	spamButton.Font = Enum.Font.GothamBold
+	spamButton.AutoButtonColor = false
+	spamButton.Parent = row
+	Instance.new("UICorner", spamButton).CornerRadius = UDim.new(0, 7)
+
+	local spamStroke = Instance.new("UIStroke")
+	spamStroke.Color = Color3.fromRGB(255, 120, 130)
+	spamStroke.Thickness = 1
+	spamStroke.Transparency = 0.35
+	spamStroke.Parent = spamButton
+
+	spamButton.MouseEnter:Connect(function()
+		TweenService:Create(spamButton, TweenInfo.new(0.15), {BackgroundColor3 = Color3.fromRGB(230, 70, 85)}):Play()
+	end)
+	spamButton.MouseLeave:Connect(function()
+		TweenService:Create(spamButton, TweenInfo.new(0.15), {BackgroundColor3 = Color3.fromRGB(205, 55, 70)}):Play()
+	end)
+
+	spamButton.Activated:Connect(function()
+		task.spawn(spamPlayer, player)
+	end)
+end
+
+local function refreshMiniPanel()
+	for _, child in ipairs(miniScroll:GetChildren()) do
+		if child:IsA("Frame") then
+			child:Destroy()
+		end
+	end
+
+	local list = Players:GetPlayers()
+	table.sort(list, function(a, b)
+		return string.lower(a.Name) < string.lower(b.Name)
+	end)
+
+	local order = 0
+	for _, player in ipairs(list) do
+		if player ~= LocalPlayer then
+			order = order + 1
+			createPlayerRow(player, order)
+		end
+	end
+
+	miniScroll.CanvasSize = UDim2.new(0, 0, 0, math.max(0, order * 38))
+end
+
+refreshMiniPanel()
+
+Players.PlayerAdded:Connect(function()
+	task.defer(refreshMiniPanel)
+end)
+Players.PlayerRemoving:Connect(function()
+	task.defer(refreshMiniPanel)
+end)
 
 -- Minimize
 local isMinimized = false
@@ -1007,6 +1221,7 @@ minimizeButton.Activated:Connect(function()
 		minimizeButton.Text = "─"
 		contentContainer.Visible = true
 	end
+	task.delay(0.32, clampPanel)
 end)
 
 -- Tray button (so mobile users can reopen the panel)
@@ -1058,15 +1273,19 @@ local function updateScale()
 	end
 end
 
-local function clampPanel()
+function clampPanel()
 	local camera = workspace.CurrentCamera
 	local vp = camera and camera.ViewportSize or Vector2.new(1280, 720)
 	local size = controlPanel.AbsoluteSize
 	local pos = controlPanel.Position
 	local x = pos.X.Scale * vp.X + pos.X.Offset
 	local y = pos.Y.Scale * vp.Y + pos.Y.Offset
+	local totalHeight = size.Y
+	if miniPanel and miniPanel.Visible then
+		totalHeight = totalHeight + miniPanel.AbsoluteSize.Y + 8 * uiScale.Scale
+	end
 	x = math.clamp(x, 0, math.max(0, vp.X - size.X))
-	y = math.clamp(y, 0, math.max(0, vp.Y - size.Y))
+	y = math.clamp(y, 0, math.max(0, vp.Y - totalHeight))
 	controlPanel.Position = UDim2.fromOffset(x, y)
 end
 
