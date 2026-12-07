@@ -77,6 +77,7 @@ local miniPanelEnabled = false
 local autoStealEnabled = false
 local infiniteJumpEnabled = false
 local kickOnStealEnabled = false
+local quickButtonPositions = {}
 
 local function loadConfig()
 	if not readfile then return end
@@ -100,6 +101,15 @@ local function loadConfig()
 	if type(data.autoStealEnabled) == "boolean" then autoStealEnabled = data.autoStealEnabled end
 	if type(data.infiniteJumpEnabled) == "boolean" then infiniteJumpEnabled = data.infiniteJumpEnabled end
 	if type(data.kickOnStealEnabled) == "boolean" then kickOnStealEnabled = data.kickOnStealEnabled end
+
+	if type(data.quickButtonPositions) == "table" then
+		for name, pos in pairs(data.quickButtonPositions) do
+			if type(name) == "string" and type(pos) == "table"
+				and type(pos.x) == "number" and type(pos.y) == "number" then
+				quickButtonPositions[name] = { x = pos.x, y = pos.y }
+			end
+		end
+	end
 end
 
 local function saveConfig()
@@ -112,6 +122,7 @@ local function saveConfig()
 		autoStealEnabled = autoStealEnabled,
 		infiniteJumpEnabled = infiniteJumpEnabled,
 		kickOnStealEnabled = kickOnStealEnabled,
+		quickButtonPositions = quickButtonPositions,
 	}
 	pcall(function()
 		if makefolder then
@@ -785,6 +796,56 @@ local function startKickOnSteal()
 end
 
 --=====================================================================
+-- Quick action: clone
+--=====================================================================
+local function performClone()
+	if type(getgc) ~= "function" then
+		warn("Rez's Defender: getgc is not available")
+		return
+	end
+
+	local ok, err = pcall(function()
+		local useItem
+		local checked = 0
+		for _, value in pairs(getgc()) do
+			checked = checked + 1
+			if checked % 1000 == 0 then
+				task.wait()
+			end
+			if typeof(value) == "function" then
+				local info = debug.getinfo(value)
+				if info and info.name == "observeEquippedTool" then
+					useItem = debug.getupvalue(value, 1)
+					break
+				end
+			end
+		end
+
+		if not useItem then
+			error("clone remote not found")
+		end
+
+		local packages = ReplicatedStorage:FindFirstChild("Packages")
+		local net = packages and packages:FindFirstChild("Net")
+		if not net then
+			error("Packages.Net not found")
+		end
+
+		local tprem = net:GetChildren()[4]
+		if not tprem then
+			error("clone remote missing")
+		end
+
+		useItem:FireServer()
+		tprem:FireServer()
+	end)
+
+	if not ok then
+		warn("Rez's Defender clone failed: " .. tostring(err))
+	end
+end
+
+--=====================================================================
 -- Base Defender: detects who is stealing from you
 --=====================================================================
 local function startBaseDefender()
@@ -974,7 +1035,7 @@ screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 -- Main panel
 local controlPanel = Instance.new("Frame")
 controlPanel.Name = "ControlPanel"
-controlPanel.Size = UDim2.new(0, 246, 0, 282)
+controlPanel.Size = UDim2.new(0, 246, 0, 314)
 controlPanel.Position = UDim2.new(1, -260, 0, 12)
 controlPanel.BackgroundColor3 = Color3.fromRGB(15, 20, 28)
 controlPanel.BackgroundTransparency = 0.005
@@ -1090,6 +1151,169 @@ contentContainer.Size = UDim2.new(1, -16, 1, -43)
 contentContainer.Position = UDim2.new(0, 8, 0, 39)
 contentContainer.BackgroundTransparency = 1
 contentContainer.Parent = controlPanel
+
+-- Floating quick actions (separate from the panel, draggable, saved positions)
+local QUICK_BUTTON_WIDTH = 84
+local QUICK_BUTTON_HEIGHT = 44
+local quickButtons = {}
+
+local function viewportSize()
+	local camera = workspace.CurrentCamera
+	return camera and camera.ViewportSize or Vector2.new(1280, 720)
+end
+
+local function applyQuickPosition(button, src)
+	local vp = viewportSize()
+	local px = math.clamp(src.x, 0, 1) * vp.X
+	local py = math.clamp(src.y, 0, 1) * vp.Y
+	px = math.clamp(px, 0, math.max(0, vp.X - QUICK_BUTTON_WIDTH))
+	py = math.clamp(py, 0, math.max(0, vp.Y - QUICK_BUTTON_HEIGHT))
+	button.Position = UDim2.fromOffset(px, py)
+end
+
+local function captureQuickPosition(button)
+	local vp = viewportSize()
+	return {
+		x = button.Position.X.Offset / vp.X,
+		y = button.Position.Y.Offset / vp.Y,
+	}
+end
+
+local function clampQuickButton(button)
+	applyQuickPosition(button, captureQuickPosition(button))
+end
+
+local function clampQuickButtons()
+	for _, button in ipairs(quickButtons) do
+		clampQuickButton(button)
+	end
+end
+
+local function createQuickButton(text, color, key, fallback)
+	local button = Instance.new("TextButton")
+	button.Name = "QuickAction" .. key
+	button.Size = UDim2.fromOffset(QUICK_BUTTON_WIDTH, QUICK_BUTTON_HEIGHT)
+	button.BackgroundColor3 = color
+	button.BorderSizePixel = 0
+	button.Text = text
+	button.TextColor3 = Color3.fromRGB(255, 255, 255)
+	button.TextSize = 13
+	button.Font = Enum.Font.GothamBold
+	button.AutoButtonColor = false
+	button.Active = true
+	button.Parent = screenGui
+	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 10)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = color:Lerp(Color3.fromRGB(255, 255, 255), 0.35)
+	stroke.Thickness = 1.4
+	stroke.Transparency = 0.2
+	stroke.Parent = button
+
+	local hoverColor = color:Lerp(Color3.fromRGB(255, 255, 255), 0.15)
+	button.MouseEnter:Connect(function()
+		TweenService:Create(button, TweenInfo.new(0.15), {BackgroundColor3 = hoverColor}):Play()
+	end)
+	button.MouseLeave:Connect(function()
+		TweenService:Create(button, TweenInfo.new(0.15), {BackgroundColor3 = color}):Play()
+	end)
+
+	applyQuickPosition(button, quickButtonPositions[key] or fallback)
+	table.insert(quickButtons, button)
+	return button
+end
+
+local function makeQuickButtonDraggable(button, key, onTap)
+	local pressInput = nil
+	local pressStart = nil
+	local pressPos = nil
+	local moved = false
+
+	local function isPress(input)
+		return input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+	end
+
+	button.InputBegan:Connect(function(input)
+		if pressInput then return end
+		if not isPress(input) then return end
+		pressInput = input
+		pressStart = input.Position
+		pressPos = button.Position
+		moved = false
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if not pressInput or not pressStart or not pressPos then return end
+
+		local isMouseMove = pressInput.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == Enum.UserInputType.MouseMovement
+		local isSameTouch = input == pressInput and input.UserInputType == Enum.UserInputType.Touch
+		if not (isMouseMove or isSameTouch) then return end
+
+		local delta = input.Position - pressStart
+		if math.abs(delta.X) > 6 or math.abs(delta.Y) > 6 then
+			moved = true
+		end
+		button.Position = UDim2.new(
+			pressPos.X.Scale,
+			pressPos.X.Offset + delta.X,
+			pressPos.Y.Scale,
+			pressPos.Y.Offset + delta.Y
+		)
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if not pressInput then return end
+
+		local endedMouse = pressInput.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == Enum.UserInputType.MouseButton1
+		local endedTouch = input == pressInput and input.UserInputType == Enum.UserInputType.Touch
+		if not (endedMouse or endedTouch) then return end
+
+		pressInput = nil
+		pressStart = nil
+		pressPos = nil
+
+		if moved then
+			clampQuickButton(button)
+			quickButtonPositions[key] = captureQuickPosition(button)
+			saveConfig()
+		else
+			onTap()
+		end
+	end)
+end
+
+local leaveButton = createQuickButton(
+	"LEAVE",
+	Color3.fromRGB(200, 70, 85),
+	"Leave",
+	{ x = 0.02, y = 0.42 }
+)
+local cloneButton = createQuickButton(
+	"CLONE",
+	Color3.fromRGB(130, 90, 220),
+	"Clone",
+	{ x = 0.02, y = 0.58 }
+)
+
+makeQuickButtonDraggable(leaveButton, "Leave", function()
+	LocalPlayer:Kick("rezhub kicked you")
+end)
+
+local cloneBusy = false
+makeQuickButtonDraggable(cloneButton, "Clone", function()
+	if cloneBusy then return end
+	cloneBusy = true
+	local label = cloneButton.Text
+	cloneButton.Text = "..."
+	task.spawn(function()
+		performClone()
+		cloneButton.Text = label
+		cloneBusy = false
+	end)
+end)
 
 local toggleScroll = Instance.new("ScrollingFrame")
 toggleScroll.Name = "Toggles"
@@ -1612,6 +1836,7 @@ if workspace.CurrentCamera then
 	workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
 		updateScale()
 		updateStealBarLayout()
+		clampQuickButtons()
 		task.defer(clampPanel)
 	end)
 end
