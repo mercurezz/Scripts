@@ -829,6 +829,56 @@ local function apClosest()
 end
 
 --=====================================================================
+-- Quick action: clone
+--=====================================================================
+local function performClone()
+	if type(getgc) ~= "function" then
+		warn("Rez's Defender: getgc is not available")
+		return
+	end
+
+	local ok, err = pcall(function()
+		local useItem
+		local checked = 0
+		for _, value in pairs(getgc()) do
+			checked = checked + 1
+			if checked % 1000 == 0 then
+				task.wait()
+			end
+			if typeof(value) == "function" then
+				local info = debug.getinfo(value)
+				if info and info.name == "observeEquippedTool" then
+					useItem = debug.getupvalue(value, 1)
+					break
+				end
+			end
+		end
+
+		if not useItem then
+			error("clone remote not found")
+		end
+
+		local packages = ReplicatedStorage:FindFirstChild("Packages")
+		local net = packages and packages:FindFirstChild("Net")
+		if not net then
+			error("Packages.Net not found")
+		end
+
+		local tprem = net:GetChildren()[4]
+		if not tprem then
+			error("clone remote missing")
+		end
+
+		useItem:FireServer()
+		tprem:FireServer()
+	end)
+
+	if not ok then
+		warn("Rez's Defender clone failed: " .. tostring(err))
+	end
+end
+
+--=====================================================================
 -- Base Defender: detects who is stealing from you
 --=====================================================================
 local function startBaseDefender()
@@ -1280,6 +1330,12 @@ local apButton = createQuickButton(
 	"ApClosest",
 	{ x = 0.02, y = 0.58 }
 )
+local cloneButton = createQuickButton(
+	"CLONE",
+	Color3.fromRGB(70, 190, 220),
+	"Clone",
+	{ x = 0.02, y = 0.74 }
+)
 
 makeQuickButtonDraggable(leaveButton, "Leave", function()
 	LocalPlayer:Kick("rezhub kicked you")
@@ -1295,6 +1351,19 @@ makeQuickButtonDraggable(apButton, "ApClosest", function()
 		apClosest()
 		apButton.Text = label
 		apBusy = false
+	end)
+end)
+
+local cloneBusy = false
+makeQuickButtonDraggable(cloneButton, "Clone", function()
+	if cloneBusy then return end
+	cloneBusy = true
+	local label = cloneButton.Text
+	cloneButton.Text = "..."
+	task.spawn(function()
+		performClone()
+		cloneButton.Text = label
+		cloneBusy = false
 	end)
 end)
 
