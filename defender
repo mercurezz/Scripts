@@ -75,6 +75,8 @@ local miniPanelEnabled = false
 local autoStealEnabled = false
 local infiniteJumpEnabled = false
 local kickOnStealEnabled = false
+local playerESPEnabled = false
+local cloneESPEnabled = false
 local quickButtonPositions = {}
 
 local function loadConfig()
@@ -99,6 +101,8 @@ local function loadConfig()
 	if type(data.autoStealEnabled) == "boolean" then autoStealEnabled = data.autoStealEnabled end
 	if type(data.infiniteJumpEnabled) == "boolean" then infiniteJumpEnabled = data.infiniteJumpEnabled end
 	if type(data.kickOnStealEnabled) == "boolean" then kickOnStealEnabled = data.kickOnStealEnabled end
+	if type(data.playerESPEnabled) == "boolean" then playerESPEnabled = data.playerESPEnabled end
+	if type(data.cloneESPEnabled) == "boolean" then cloneESPEnabled = data.cloneESPEnabled end
 
 	if type(data.quickButtonPositions) == "table" then
 		for name, pos in pairs(data.quickButtonPositions) do
@@ -120,6 +124,8 @@ local function saveConfig()
 		autoStealEnabled = autoStealEnabled,
 		infiniteJumpEnabled = infiniteJumpEnabled,
 		kickOnStealEnabled = kickOnStealEnabled,
+		playerESPEnabled = playerESPEnabled,
+		cloneESPEnabled = cloneESPEnabled,
 		quickButtonPositions = quickButtonPositions,
 	}
 	pcall(function()
@@ -879,6 +885,104 @@ local function performClone()
 end
 
 --=====================================================================
+-- ESP: player + clone (adapted from Aurora)
+--=====================================================================
+local ESP_FOLDER_NAME = "RezDefenderESP"
+local PLAYER_ESP_COLOR = Color3.fromRGB(255, 45, 45)
+local CLONE_ESP_COLOR = Color3.fromRGB(95, 145, 255)
+
+local espFolder = nil
+local espHighlights = {}
+
+local function getESPFolder()
+	if espFolder and espFolder.Parent then
+		return espFolder
+	end
+	espFolder = workspace:FindFirstChild(ESP_FOLDER_NAME)
+	if not espFolder then
+		espFolder = Instance.new("Folder")
+		espFolder.Name = ESP_FOLDER_NAME
+		espFolder.Parent = workspace
+	end
+	return espFolder
+end
+
+local function applyESP(model, color, category)
+	if not model or not model.Parent then return end
+
+	local record = espHighlights[model]
+	if not record or not record.highlight or not record.highlight.Parent then
+		local highlight = Instance.new("Highlight")
+		highlight.Name = "RezESP"
+		highlight.Adornee = model
+		highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		highlight.FillTransparency = 0.65
+		highlight.OutlineTransparency = 0.15
+		highlight.Parent = getESPFolder()
+		record = { highlight = highlight }
+		espHighlights[model] = record
+	end
+
+	record.category = category
+	record.highlight.FillColor = color
+	record.highlight.OutlineColor = color
+	record.highlight.Enabled = true
+end
+
+local function removeESP(model)
+	local record = espHighlights[model]
+	if record then
+		if record.highlight then
+			record.highlight:Destroy()
+		end
+		espHighlights[model] = nil
+	end
+end
+
+local function clearESP(category)
+	for model, record in pairs(espHighlights) do
+		if not category or record.category == category then
+			removeESP(model)
+		end
+	end
+end
+
+local function isCloneModel(object)
+	return object:IsA("Model") and tostring(object.Name):match("^(%d+)_Clone") ~= nil
+end
+
+local function espLoop()
+	while screenGui and screenGui.Parent do
+		task.wait(0.5)
+
+		for model in pairs(espHighlights) do
+			if not model.Parent then
+				removeESP(model)
+			end
+		end
+
+		if playerESPEnabled then
+			for _, player in ipairs(Players:GetPlayers()) do
+				if player ~= LocalPlayer then
+					local character = player.Character
+					if character and character:FindFirstChildOfClass("Humanoid") then
+						applyESP(character, PLAYER_ESP_COLOR, "Player")
+					end
+				end
+			end
+		end
+
+		if cloneESPEnabled then
+			for _, object in ipairs(workspace:GetChildren()) do
+				if isCloneModel(object) then
+					applyESP(object, CLONE_ESP_COLOR, "Clone")
+				end
+			end
+		end
+	end
+end
+
+--=====================================================================
 -- Base Defender: detects who is stealing from you
 --=====================================================================
 local function startBaseDefender()
@@ -1375,7 +1479,7 @@ toggleScroll.BorderSizePixel = 0
 toggleScroll.ScrollBarThickness = 4
 toggleScroll.ScrollBarImageColor3 = Color3.fromRGB(80, 120, 180)
 toggleScroll.ScrollingDirection = Enum.ScrollingDirection.Y
-toggleScroll.CanvasSize = UDim2.new(0, 0, 0, 406)
+toggleScroll.CanvasSize = UDim2.new(0, 0, 0, 522)
 toggleScroll.Parent = contentContainer
 
 -- Toggle builder
@@ -1504,6 +1608,16 @@ local function setToggle(key, on)
 		infiniteJumpEnabled = on
 	elseif key == "kickOnSteal" then
 		kickOnStealEnabled = on
+	elseif key == "playerESP" then
+		playerESPEnabled = on
+		if not on then
+			clearESP("Player")
+		end
+	elseif key == "cloneESP" then
+		cloneESPEnabled = on
+		if not on then
+			clearESP("Clone")
+		end
 	elseif key == "miniPanel" then
 		miniPanelEnabled = on
 		if miniPanel then
@@ -1525,6 +1639,8 @@ local autoStealToggle = createToggleButton("AUTO STEAL (1.4s HOLD)", 174, autoSt
 local infiniteJumpToggle = createToggleButton("INFINITE JUMP", 232, infiniteJumpEnabled, Color3.fromRGB(100, 170, 255), "infiniteJump")
 local kickOnStealToggle = createToggleButton("KICK ON STEAL (SELF)", 290, kickOnStealEnabled, Color3.fromRGB(230, 100, 70), "kickOnSteal")
 local miniPanelToggle = createToggleButton("PLAYER SPAM PANEL (MOBILE)", 348, miniPanelEnabled, Color3.fromRGB(150, 110, 235), "miniPanel")
+local playerESPToggle = createToggleButton("PLAYER ESP", 406, playerESPEnabled, Color3.fromRGB(255, 90, 90), "playerESP")
+local cloneESPToggle = createToggleButton("CLONE ESP", 464, cloneESPEnabled, Color3.fromRGB(95, 145, 255), "cloneESP")
 
 kickToggle.button.Activated:Connect(function()
 	setToggle("spamKick", not spamKickEnabled)
@@ -1546,6 +1662,12 @@ kickOnStealToggle.button.Activated:Connect(function()
 end)
 miniPanelToggle.button.Activated:Connect(function()
 	setToggle("miniPanel", not miniPanelEnabled)
+end)
+playerESPToggle.button.Activated:Connect(function()
+	setToggle("playerESP", not playerESPEnabled)
+end)
+cloneESPToggle.button.Activated:Connect(function()
+	setToggle("cloneESP", not cloneESPEnabled)
 end)
 
 -- Enforce exclusivity if the saved config had both on
@@ -1857,40 +1979,59 @@ end)
 --=====================================================================
 -- Start
 --=====================================================================
--- Infinite jump: hold Space (or the jump button) to fly upward
-local jumpHoldUntil = 0
+-- Infinite jump (Aurora logic: one impulse per jump request, sustained while held)
+local infJumpPending = false
 
 UserInputService.JumpRequest:Connect(function()
-	jumpHoldUntil = os.clock() + 0.35
+	if infiniteJumpEnabled then
+		infJumpPending = true
+	end
 end)
 
 RunService.Heartbeat:Connect(function()
 	if not infiniteJumpEnabled then
-		jumpHoldUntil = 0
+		infJumpPending = false
 		return
 	end
 
 	local character = LocalPlayer.Character
 	local hrp = character and character:FindFirstChild("HumanoidRootPart")
-	if not hrp then return end
-
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	local holdingJump = UserInputService:IsKeyDown(Enum.KeyCode.Space)
-		or os.clock() < jumpHoldUntil
-		or (humanoid ~= nil and humanoid.Jump)
-
-	local velocity = hrp.AssemblyLinearVelocity
-	if holdingJump then
-		-- Fly upward while the jump input is held
-		hrp.AssemblyLinearVelocity = Vector3.new(velocity.X, 50, velocity.Z)
-	elseif velocity.Y < -80 then
-		hrp.AssemblyLinearVelocity = Vector3.new(velocity.X, -80, velocity.Z)
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not hrp or not humanoid or humanoid.Health <= 0 then
+		infJumpPending = false
+		return
 	end
+
+	-- Don't fly while typing in a text box
+	if UserInputService:GetFocusedTextBox() ~= nil then
+		infJumpPending = false
+		return
+	end
+
+	local shouldJump = infJumpPending or humanoid.Jump
+	infJumpPending = false
+
+	if not shouldJump then
+		shouldJump = UserInputService:IsKeyDown(Enum.KeyCode.Space)
+	end
+
+	if not shouldJump then
+		return
+	end
+
+	if humanoid.PlatformStand then
+		humanoid.PlatformStand = false
+	end
+
+	local rootPart = hrp.AssemblyRootPart or hrp
+	local velocity = rootPart.AssemblyLinearVelocity
+	rootPart.AssemblyLinearVelocity = Vector3.new(velocity.X, 40, velocity.Z)
 end)
 
 task.spawn(startBaseDefender)
 task.spawn(startAntiTP)
 task.spawn(autoStealLoop)
 task.spawn(startKickOnSteal)
+task.spawn(espLoop)
 
 print("Rez's Defender loaded.")
