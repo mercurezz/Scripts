@@ -29,37 +29,62 @@ local miniPanel
 local clampPanel
 
 --=====================================================================
--- Command sending (remote from the working spam script)
+-- Command sending
 --=====================================================================
 local ADMIN_UUID = "31e22262-a1a7-4f5f-b66c-551d0b72bbc5"
+-- Commands are sent through a small serialized queue so a burst (e.g. AP
+-- closest) doesn't fire many InvokeServer calls in the same frame and get
+-- dropped by the server's rate limit.
+local commandQueue = {}
+local commandWorkerRunning = false
+local COMMAND_SPACING = 0.08
 
-local function getAdminRemote()
+-- Exact remote logic from the working script: Net child 148, else 147.
+local function deliverCommand(command, targetPlayer)
 	local packages = ReplicatedStorage:FindFirstChild("Packages")
 	local net = packages and packages:FindFirstChild("Net")
-	if not net then return nil end
+	if not net then return false end
+
 	local children = net:GetChildren()
-	local remote = children[146]
-	if not (remote and remote:IsA("RemoteFunction")) then
-		remote = children[147]
-	end
+	local remote = children[148]
 	if remote and remote:IsA("RemoteFunction") then
-		return remote
+		local ok = pcall(function()
+			remote:InvokeServer(ADMIN_UUID, targetPlayer, command)
+		end)
+		return ok
 	end
-	return nil
+
+	remote = children[147]
+	if remote and remote:IsA("RemoteFunction") then
+		local ok = pcall(function()
+			remote:InvokeServer(ADMIN_UUID, targetPlayer, command)
+		end)
+		return ok
+	end
+
+	return false
+end
+
+local function processCommandQueue()
+	if commandWorkerRunning then return end
+	commandWorkerRunning = true
+
+	task.spawn(function()
+		while #commandQueue > 0 do
+			local job = table.remove(commandQueue, 1)
+			if job and job.player then
+				deliverCommand(job.command, job.player)
+			end
+			task.wait(COMMAND_SPACING)
+		end
+		commandWorkerRunning = false
+	end)
 end
 
 local function sendCommand(command, targetPlayer)
 	if not targetPlayer then return end
-	local remote = getAdminRemote()
-	if not remote then
-		warn("Rez's Defender: admin remote not found")
-		return
-	end
-	task.spawn(function()
-		pcall(function()
-			remote:InvokeServer(ADMIN_UUID, targetPlayer, command)
-		end)
-	end)
+	table.insert(commandQueue, { command = command, player = targetPlayer })
+	processCommandQueue()
 end
 
 --=====================================================================
@@ -72,7 +97,6 @@ local spamKickEnabled = false
 local spamNoKickEnabled = false
 local antiTPEnabled = false
 local miniPanelEnabled = false
-local autoStealEnabled = false
 local infiniteJumpEnabled = false
 local kickOnStealEnabled = false
 local playerESPEnabled = false
@@ -98,7 +122,6 @@ local function loadConfig()
 	if type(data.spamNoKickEnabled) == "boolean" then spamNoKickEnabled = data.spamNoKickEnabled end
 	if type(data.antiTPEnabled) == "boolean" then antiTPEnabled = data.antiTPEnabled end
 	if type(data.miniPanelEnabled) == "boolean" then miniPanelEnabled = data.miniPanelEnabled end
-	if type(data.autoStealEnabled) == "boolean" then autoStealEnabled = data.autoStealEnabled end
 	if type(data.infiniteJumpEnabled) == "boolean" then infiniteJumpEnabled = data.infiniteJumpEnabled end
 	if type(data.kickOnStealEnabled) == "boolean" then kickOnStealEnabled = data.kickOnStealEnabled end
 	if type(data.playerESPEnabled) == "boolean" then playerESPEnabled = data.playerESPEnabled end
@@ -121,7 +144,6 @@ local function saveConfig()
 		spamNoKickEnabled = spamNoKickEnabled,
 		antiTPEnabled = antiTPEnabled,
 		miniPanelEnabled = miniPanelEnabled,
-		autoStealEnabled = autoStealEnabled,
 		infiniteJumpEnabled = infiniteJumpEnabled,
 		kickOnStealEnabled = kickOnStealEnabled,
 		playerESPEnabled = playerESPEnabled,
@@ -148,8 +170,6 @@ local notificationRemote = nil
 -- proof that someone is stealing from THIS player.
 local localStealAlertAt = 0
 local notifiedThiefName = nil
--- Fallback punishment if balloon/ragdoll are unavailable: every other command.
-local extraCommands = {"rocket", "jail", "inverse", "tiny", "morph", "jumpscare"}
 -- Small grace window so stale/laggy data right after joining or toggling on
 -- can't punish someone before the game has settled.
 local defenseArmedAt = tick() + 5
@@ -506,7 +526,9 @@ local function isCommandOnCooldown(cmdName)
 		local content = panel and panel:FindFirstChild("Content")
 		local scrolling = content and content:FindFirstChild("ScrollingFrame")
 		local cmd = scrolling and scrolling:FindFirstChild(cmdName)
-		local timer = cmd and cmd:FindFirstChild("Timer")
+		if not cmd then return false end
+		if cmd:GetAttribute("OnCooldown") == true then return true end
+		local timer = cmd:FindFirstChild("Timer")
 		return timer ~= nil and timer.Visible == true
 	end)
 	return ok and onCooldown == true
@@ -515,6 +537,11 @@ end
 --=====================================================================
 -- Punishment
 --=====================================================================
+-- Ordered so the strongest punishment is attempted first, but short-cooldown
+-- commands (tiny/inverse) guarantee something still lands when the long ones
+-- are cooling down.
+local DEFENSE_COMMANDS = {"balloon", "ragdoll", "tiny", "inverse", "rocket", "jail", "morph", "jumpscare"}
+
 local function executeDefense(targetPlayerName, shouldKick)
 	if tick() < defenseArmedAt then return end
 	if not targetPlayerName or targetPlayerName == LocalPlayer.Name then return end
@@ -530,17 +557,22 @@ local function executeDefense(targetPlayerName, shouldKick)
 		punishedPlayers[targetPlayerName] = nil
 	end)
 
-	-- Balloon if it's ready; if balloon is on cooldown, ragdoll instead;
-	-- if both are cooling down, run every other command left.
-	if not isCommandOnCooldown("balloon") then
-		sendCommand("balloon", targetPlayer)
-	elseif not isCommandOnCooldown("ragdoll") then
-		sendCommand("ragdoll", targetPlayer)
-	else
-		for _, cmd in ipairs(extraCommands) do
+	-- Send the first few commands that are not on cooldown.
+	local sent = 0
+	for _, cmd in ipairs(DEFENSE_COMMANDS) do
+		if not isCommandOnCooldown(cmd) then
 			sendCommand(cmd, targetPlayer)
-			task.wait(0.03)
+			sent = sent + 1
+			task.wait(0.05)
+			if sent >= 3 then break end
 		end
+	end
+
+	-- Panel missing or everything showed on cooldown: still try the fast ones so
+	-- defense is never silent because of a stale/absent cooldown reading.
+	if sent == 0 then
+		sendCommand("tiny", targetPlayer)
+		sendCommand("inverse", targetPlayer)
 	end
 
 	if shouldKick and canKick() then
@@ -614,136 +646,6 @@ local function spamPlayer(player)
 		sendCommand(cmd, player)
 		spamLocalCooldowns[cmd] = tick()
 		task.wait(0.03)
-	end
-end
-
---=====================================================================
--- Auto Steal (mobile)
---=====================================================================
-local STEAL_HOLD_DURATION = 1.4
-
-local function promptLooksLikeSteal(prompt)
-	if isStealState(prompt) then return true end
-	local ok, looksLikeSteal = pcall(function()
-		local action = string.lower(prompt.ActionText or "")
-		local object = string.lower(prompt.ObjectText or "")
-		return string.find(action .. " " .. object, "steal", 1, true) ~= nil
-	end)
-	return ok and looksLikeSteal == true
-end
-
--- Finds the closest steal prompt on another player's plot.
-local function getNearestStealPrompt()
-	local character = LocalPlayer.Character
-	local hrp = character and character:FindFirstChild("HumanoidRootPart")
-	if not hrp then return nil end
-
-	local plots = workspace:FindFirstChild("Plots")
-	if not plots then return nil end
-
-	local myPlot = findMyPlot()
-	local bestPrompt, bestDistance = nil, math.huge
-
-	for _, plot in ipairs(plots:GetChildren()) do
-		if plot ~= myPlot then
-			local animals = plot:FindFirstChild("AnimalPodiums")
-			if animals then
-				for _, podium in ipairs(animals:GetChildren()) do
-					local ok, descendants = pcall(function()
-						return podium:GetDescendants()
-					end)
-					if ok then
-						for _, object in ipairs(descendants) do
-							if object:IsA("ProximityPrompt") and object.Enabled and promptLooksLikeSteal(object) then
-								local parent = object.Parent
-								local position = nil
-
-								if parent and parent:IsA("Attachment") then
-									local okPos, worldPos = pcall(function()
-										return parent.WorldPosition
-									end)
-									if okPos then position = worldPos end
-								elseif parent and parent:IsA("BasePart") then
-									position = parent.Position
-								end
-
-								if position then
-									local distance = (hrp.Position - position).Magnitude
-									if distance < bestDistance then
-										bestPrompt = object
-										bestDistance = distance
-									end
-								end
-							end
-						end
-					end
-				end
-			end
-		end
-	end
-
-	return bestPrompt, bestDistance
-end
-
-local function fireNearestStealPrompt()
-	local prompt, distance = getNearestStealPrompt()
-	if not prompt then
-		return false
-	end
-
-	pcall(function()
-		prompt.HoldDuration = STEAL_HOLD_DURATION
-	end)
-
-	local maxDistance = prompt.MaxActivationDistance or 10
-	local withinRange = distance and distance <= (maxDistance + 4)
-	local began = false
-
-	if withinRange then
-		began = pcall(function()
-			prompt:InputHoldBegin()
-		end)
-	end
-
-	if began then
-		local startedAt = tick()
-		while autoStealEnabled do
-			local elapsed = tick() - startedAt
-			if elapsed >= STEAL_HOLD_DURATION then break end
-			task.wait(0.03)
-		end
-
-		pcall(function()
-			prompt:InputHoldEnd()
-		end)
-
-		if autoStealEnabled then
-			task.wait(0.25)
-			return true
-		end
-		return false
-	end
-
-	-- Executor fallback for prompts outside normal hold range.
-	if type(fireproximityprompt) == "function" then
-		local ok = pcall(fireproximityprompt, prompt)
-		if ok then
-			task.wait(0.25)
-			return true
-		end
-	end
-
-	return false
-end
-
-local function autoStealLoop()
-	while screenGui and screenGui.Parent do
-		if autoStealEnabled then
-			local fired = fireNearestStealPrompt()
-			task.wait(fired and 0.1 or 0.5)
-		else
-			task.wait(0.5)
-		end
 	end
 end
 
@@ -835,61 +737,13 @@ local function apClosest()
 end
 
 --=====================================================================
--- Quick action: clone
---=====================================================================
-local function performClone()
-	if type(getgc) ~= "function" then
-		warn("Rez's Defender: getgc is not available")
-		return
-	end
-
-	local ok, err = pcall(function()
-		local useItem
-		local checked = 0
-		for _, value in pairs(getgc()) do
-			checked = checked + 1
-			if checked % 1000 == 0 then
-				task.wait()
-			end
-			if typeof(value) == "function" then
-				local info = debug.getinfo(value)
-				if info and info.name == "observeEquippedTool" then
-					useItem = debug.getupvalue(value, 1)
-					break
-				end
-			end
-		end
-
-		if not useItem then
-			error("clone remote not found")
-		end
-
-		local packages = ReplicatedStorage:FindFirstChild("Packages")
-		local net = packages and packages:FindFirstChild("Net")
-		if not net then
-			error("Packages.Net not found")
-		end
-
-		local tprem = net:GetChildren()[4]
-		if not tprem then
-			error("clone remote missing")
-		end
-
-		useItem:FireServer()
-		tprem:FireServer()
-	end)
-
-	if not ok then
-		warn("Rez's Defender clone failed: " .. tostring(err))
-	end
-end
-
---=====================================================================
--- ESP: player + clone (adapted from Aurora)
+-- ESP: players (highlights + info tags)
 --=====================================================================
 local ESP_FOLDER_NAME = "RezDefenderESP"
 local PLAYER_ESP_COLOR = Color3.fromRGB(255, 45, 45)
 local CLONE_ESP_COLOR = Color3.fromRGB(95, 145, 255)
+local ESP_TEXT_RED = Color3.fromRGB(255, 40, 40)
+local ESP_TEXT_BLACK = Color3.fromRGB(0, 0, 0)
 
 local espFolder = nil
 local espHighlights = {}
@@ -907,7 +761,114 @@ local function getESPFolder()
 	return espFolder
 end
 
-local function applyESP(model, color, category)
+local ADMIN_ATTRS = {
+	"Admin", "IsAdmin", "admin", "Staff", "staff", "Moderator",
+	"moderator", "Owner", "owner", "AdminLevel", "PermissionLevel",
+}
+
+-- Best-effort admin detection. Other players' PlayerGui isn't replicated, so
+-- check attributes, child tags, team, chat tags, and character tags instead.
+local function hasAdminPanel(player)
+	if not player then return false end
+
+	if player == LocalPlayer then
+		local playerGui = player:FindFirstChild("PlayerGui")
+		if playerGui and playerGui:FindFirstChild("AdminPanel") then
+			return true
+		end
+	end
+
+	for _, name in ipairs(ADMIN_ATTRS) do
+		local ok, value = pcall(function()
+			return player:GetAttribute(name)
+		end)
+		if ok and value ~= nil then
+			if value == true then
+				return true
+			elseif type(value) == "number" and value > 0 then
+				return true
+			elseif type(value) == "string" and value ~= "" and value ~= "0"
+				and string.lower(value) ~= "false" then
+				return true
+			end
+		end
+	end
+
+	for _, child in ipairs(player:GetChildren()) do
+		if child.Name == "Admin" or child.Name == "IsAdmin"
+			or child.Name == "AdminPanel" or child.Name == "Staff" then
+			if child:IsA("BoolValue") then
+				if child.Value then return true end
+			else
+				return true
+			end
+		end
+	end
+
+	-- Generic scan: many admin systems expose attributes like AdminLevel or HasAdminPanel.
+	local okAttrs, attrs = pcall(function()
+		return player:GetAttributes()
+	end)
+	if okAttrs and type(attrs) == "table" then
+		for name, value in pairs(attrs) do
+			local lower = string.lower(tostring(name))
+			if string.find(lower, "admin", 1, true) or string.find(lower, "staff", 1, true) then
+				if value == true then
+					return true
+				elseif type(value) == "number" and value > 0 then
+					return true
+				elseif type(value) == "string" and value ~= "" and value ~= "0"
+					and string.lower(value) ~= "false" then
+					return true
+				end
+			end
+		end
+	end
+
+	local team = player.Team
+	if team then
+		local name = string.lower(team.Name)
+		if string.find(name, "admin", 1, true) or string.find(name, "staff", 1, true)
+			or string.find(name, "mod", 1, true) or string.find(name, "owner", 1, true) then
+			return true
+		end
+	end
+
+	if type(player.GetTags) == "function" then
+		local ok, tags = pcall(function()
+			return player:GetTags()
+		end)
+		if ok and type(tags) == "table" then
+			for _, tag in ipairs(tags) do
+				local name = string.lower(tostring(tag))
+				if string.find(name, "admin", 1, true) or string.find(name, "owner", 1, true)
+					or string.find(name, "staff", 1, true) or string.find(name, "mod", 1, true) then
+					return true
+				end
+			end
+		end
+	end
+
+	local character = player.Character
+	if character then
+		for _, child in ipairs(character:GetChildren()) do
+			if child.Name == "AdminPanel" or child.Name == "Admin" then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function getHeldToolName(player)
+	local character = player and player.Character
+	if not character then return nil end
+	local tool = character:FindFirstChildOfClass("Tool")
+	return tool and tool.Name or nil
+end
+
+local function applyESP(model, color, category, player)
 	if not model or not model.Parent then return end
 
 	local record = espHighlights[model]
@@ -924,6 +885,7 @@ local function applyESP(model, color, category)
 	end
 
 	record.category = category
+	record.player = player
 	record.highlight.FillColor = color
 	record.highlight.OutlineColor = color
 	record.highlight.Enabled = true
@@ -934,6 +896,18 @@ local function removeESP(model)
 	if record then
 		if record.highlight then
 			record.highlight:Destroy()
+		end
+		if record.billboard then
+			record.billboard:Destroy()
+		end
+		if record.originalTransparency then
+			for part, transparency in pairs(record.originalTransparency) do
+				if part and part.Parent then
+					pcall(function()
+						part.Transparency = transparency
+					end)
+				end
+			end
 		end
 		espHighlights[model] = nil
 	end
@@ -947,13 +921,114 @@ local function clearESP(category)
 	end
 end
 
+-- Red text with a black outline on a black tag above the head.
+local function ensureESPLabel(model)
+	local record = espHighlights[model]
+	if not record then return nil end
+	if record.label and record.label.Parent then
+		return record.label
+	end
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "RezESPInfo"
+	billboard.Size = UDim2.new(0, 250, 0, 50)
+	billboard.StudsOffsetWorldSpace = Vector3.new(0, 3.4, 0)
+	billboard.AlwaysOnTop = true
+	billboard.ResetOnSpawn = false
+	billboard.MaxDistance = 300
+	billboard.Adornee = model
+	billboard.Parent = getESPFolder()
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.fromScale(1, 1)
+	frame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	frame.BackgroundTransparency = 0.2
+	frame.BorderSizePixel = 0
+	frame.Parent = billboard
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = frame
+
+	local label = Instance.new("TextLabel")
+	label.Name = "Info"
+	label.Position = UDim2.new(0, 4, 0, 2)
+	label.Size = UDim2.new(1, -8, 1, -4)
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamBold
+	label.TextScaled = true
+	label.TextWrapped = true
+	label.TextColor3 = ESP_TEXT_RED
+	label.TextStrokeColor3 = ESP_TEXT_BLACK
+	label.TextStrokeTransparency = 0
+	label.Text = ""
+	label.Parent = frame
+
+	record.billboard = billboard
+	record.label = label
+	return label
+end
+
+local function updateESPInfo(model)
+	local record = espHighlights[model]
+	if not record then return end
+	local label = ensureESPLabel(model)
+	if not label then return end
+
+	if record.category == "Clone" then
+		label.Text = "CLONE"
+		return
+	end
+
+	local player = record.player
+	if player then
+		local toolName = getHeldToolName(player)
+		label.Text = "TOOL: " .. (toolName or "NONE")
+			.. "\nADMIN: " .. (hasAdminPanel(player) and "YES" or "NO")
+	else
+		label.Text = record.category or ""
+	end
+end
+
+-- Games hide "invisible" players by setting body parts transparent. Force them
+-- visible while ESP is on (and restore the originals when ESP is turned off).
+local function revealInvisible(model, record)
+	if not record then return end
+	record.originalTransparency = record.originalTransparency or {}
+
+	local hidden = false
+	for _, part in ipairs(model:GetDescendants()) do
+		if part:IsA("BasePart") and part.Transparency >= 0.9 then
+			hidden = true
+			break
+		end
+	end
+
+	for _, part in ipairs(model:GetDescendants()) do
+		if part:IsA("BasePart") then
+			if part.LocalTransparencyModifier ~= 0 then
+				pcall(function()
+					part.LocalTransparencyModifier = 0
+				end)
+			end
+			if hidden and part.Transparency >= 0.9 then
+				if record.originalTransparency[part] == nil then
+					record.originalTransparency[part] = part.Transparency
+				end
+				pcall(function()
+					part.Transparency = 0
+				end)
+			end
+		end
+	end
+end
+
 local function isCloneModel(object)
 	return object:IsA("Model") and tostring(object.Name):match("^(%d+)_Clone") ~= nil
 end
 
 local function espLoop()
 	while screenGui and screenGui.Parent do
-		task.wait(0.5)
+		task.wait(0.35)
 
 		for model in pairs(espHighlights) do
 			if not model.Parent then
@@ -966,7 +1041,12 @@ local function espLoop()
 				if player ~= LocalPlayer then
 					local character = player.Character
 					if character and character:FindFirstChildOfClass("Humanoid") then
-						applyESP(character, PLAYER_ESP_COLOR, "Player")
+						applyESP(character, PLAYER_ESP_COLOR, "Player", player)
+						local record = espHighlights[character]
+						if record then
+							revealInvisible(character, record)
+							updateESPInfo(character)
+						end
 					end
 				end
 			end
@@ -976,6 +1056,7 @@ local function espLoop()
 			for _, object in ipairs(workspace:GetChildren()) do
 				if isCloneModel(object) then
 					applyESP(object, CLONE_ESP_COLOR, "Clone")
+					updateESPInfo(object)
 				end
 			end
 		end
@@ -1434,12 +1515,6 @@ local apButton = createQuickButton(
 	"ApClosest",
 	{ x = 0.02, y = 0.58 }
 )
-local cloneButton = createQuickButton(
-	"CLONE",
-	Color3.fromRGB(70, 190, 220),
-	"Clone",
-	{ x = 0.02, y = 0.74 }
-)
 
 makeQuickButtonDraggable(leaveButton, "Leave", function()
 	LocalPlayer:Kick("rezhub kicked you")
@@ -1458,19 +1533,6 @@ makeQuickButtonDraggable(apButton, "ApClosest", function()
 	end)
 end)
 
-local cloneBusy = false
-makeQuickButtonDraggable(cloneButton, "Clone", function()
-	if cloneBusy then return end
-	cloneBusy = true
-	local label = cloneButton.Text
-	cloneButton.Text = "..."
-	task.spawn(function()
-		performClone()
-		cloneButton.Text = label
-		cloneBusy = false
-	end)
-end)
-
 local toggleScroll = Instance.new("ScrollingFrame")
 toggleScroll.Name = "Toggles"
 toggleScroll.Size = UDim2.new(1, 0, 1, 0)
@@ -1479,7 +1541,7 @@ toggleScroll.BorderSizePixel = 0
 toggleScroll.ScrollBarThickness = 4
 toggleScroll.ScrollBarImageColor3 = Color3.fromRGB(80, 120, 180)
 toggleScroll.ScrollingDirection = Enum.ScrollingDirection.Y
-toggleScroll.CanvasSize = UDim2.new(0, 0, 0, 522)
+toggleScroll.CanvasSize = UDim2.new(0, 0, 0, 466)
 toggleScroll.Parent = contentContainer
 
 -- Toggle builder
@@ -1602,8 +1664,6 @@ local function setToggle(key, on)
 		if on then
 			defenseArmedAt = tick() + 2
 		end
-	elseif key == "autoSteal" then
-		autoStealEnabled = on
 	elseif key == "infiniteJump" then
 		infiniteJumpEnabled = on
 	elseif key == "kickOnSteal" then
@@ -1635,12 +1695,11 @@ end
 local kickToggle = createToggleButton("SPAM IF STEALING (KICK)", 0, spamKickEnabled, Color3.fromRGB(200, 80, 100), "spamKick")
 local noKickToggle = createToggleButton("SPAM IF STEALING (NO KICK)", 58, spamNoKickEnabled, Color3.fromRGB(80, 180, 120), "spamNoKick")
 local antiTPToggle = createToggleButton("ANTI-TP SCAM (RECOMMENDED)", 116, antiTPEnabled, Color3.fromRGB(220, 160, 70), "antiTP")
-local autoStealToggle = createToggleButton("AUTO STEAL (1.4s HOLD)", 174, autoStealEnabled, Color3.fromRGB(70, 190, 220), "autoSteal")
-local infiniteJumpToggle = createToggleButton("INFINITE JUMP", 232, infiniteJumpEnabled, Color3.fromRGB(100, 170, 255), "infiniteJump")
-local kickOnStealToggle = createToggleButton("KICK ON STEAL (SELF)", 290, kickOnStealEnabled, Color3.fromRGB(230, 100, 70), "kickOnSteal")
-local miniPanelToggle = createToggleButton("PLAYER SPAM PANEL (MOBILE)", 348, miniPanelEnabled, Color3.fromRGB(150, 110, 235), "miniPanel")
-local playerESPToggle = createToggleButton("PLAYER ESP", 406, playerESPEnabled, Color3.fromRGB(255, 90, 90), "playerESP")
-local cloneESPToggle = createToggleButton("CLONE ESP", 464, cloneESPEnabled, Color3.fromRGB(95, 145, 255), "cloneESP")
+local infiniteJumpToggle = createToggleButton("INFINITE JUMP", 174, infiniteJumpEnabled, Color3.fromRGB(100, 170, 255), "infiniteJump")
+local kickOnStealToggle = createToggleButton("KICK ON STEAL", 232, kickOnStealEnabled, Color3.fromRGB(230, 100, 70), "kickOnSteal")
+local miniPanelToggle = createToggleButton("PLAYER SPAM PANEL (MOBILE)", 290, miniPanelEnabled, Color3.fromRGB(150, 110, 235), "miniPanel")
+local playerESPToggle = createToggleButton("PLAYER ESP", 348, playerESPEnabled, Color3.fromRGB(255, 90, 90), "playerESP")
+local cloneESPToggle = createToggleButton("CLONE ESP", 406, cloneESPEnabled, Color3.fromRGB(95, 145, 255), "cloneESP")
 
 kickToggle.button.Activated:Connect(function()
 	setToggle("spamKick", not spamKickEnabled)
@@ -1650,9 +1709,6 @@ noKickToggle.button.Activated:Connect(function()
 end)
 antiTPToggle.button.Activated:Connect(function()
 	setToggle("antiTP", not antiTPEnabled)
-end)
-autoStealToggle.button.Activated:Connect(function()
-	setToggle("autoSteal", not autoStealEnabled)
 end)
 infiniteJumpToggle.button.Activated:Connect(function()
 	setToggle("infiniteJump", not infiniteJumpEnabled)
@@ -2030,7 +2086,6 @@ end)
 
 task.spawn(startBaseDefender)
 task.spawn(startAntiTP)
-task.spawn(autoStealLoop)
 task.spawn(startKickOnSteal)
 task.spawn(espLoop)
 
