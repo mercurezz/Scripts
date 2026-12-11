@@ -32,14 +32,8 @@ local clampPanel
 -- Command sending
 --=====================================================================
 local ADMIN_UUID = "31e22262-a1a7-4f5f-b66c-551d0b72bbc5"
--- Commands are sent through a small serialized queue so a burst (e.g. AP
--- closest) doesn't fire many InvokeServer calls in the same frame and get
--- dropped by the server's rate limit.
-local commandQueue = {}
-local commandWorkerRunning = false
-local COMMAND_SPACING = 0.08
-
 -- Exact remote logic from the working script: Net child 148, else 147.
+-- Commands are sent immediately (no queue), matching the working mobile script.
 local function deliverCommand(command, targetPlayer)
 	local packages = ReplicatedStorage:FindFirstChild("Packages")
 	local net = packages and packages:FindFirstChild("Net")
@@ -48,43 +42,26 @@ local function deliverCommand(command, targetPlayer)
 	local children = net:GetChildren()
 	local remote = children[148]
 	if remote and remote:IsA("RemoteFunction") then
-		local ok = pcall(function()
-			remote:InvokeServer(ADMIN_UUID, targetPlayer, command)
+		local ok, reply = pcall(function()
+			return remote:InvokeServer(ADMIN_UUID, targetPlayer, command)
 		end)
-		return ok
+		if ok then return true, reply end
 	end
 
 	remote = children[147]
 	if remote and remote:IsA("RemoteFunction") then
-		local ok = pcall(function()
-			remote:InvokeServer(ADMIN_UUID, targetPlayer, command)
+		local ok, reply = pcall(function()
+			return remote:InvokeServer(ADMIN_UUID, targetPlayer, command)
 		end)
-		return ok
+		if ok then return true, reply end
 	end
 
 	return false
 end
 
-local function processCommandQueue()
-	if commandWorkerRunning then return end
-	commandWorkerRunning = true
-
-	task.spawn(function()
-		while #commandQueue > 0 do
-			local job = table.remove(commandQueue, 1)
-			if job and job.player then
-				deliverCommand(job.command, job.player)
-			end
-			task.wait(COMMAND_SPACING)
-		end
-		commandWorkerRunning = false
-	end)
-end
-
 local function sendCommand(command, targetPlayer)
-	if not targetPlayer then return end
-	table.insert(commandQueue, { command = command, player = targetPlayer })
-	processCommandQueue()
+	if not command or not targetPlayer then return false end
+	return deliverCommand(command, targetPlayer)
 end
 
 --=====================================================================
@@ -537,11 +514,6 @@ end
 --=====================================================================
 -- Punishment
 --=====================================================================
--- Ordered so the strongest punishment is attempted first, but short-cooldown
--- commands (tiny/inverse) guarantee something still lands when the long ones
--- are cooling down.
-local DEFENSE_COMMANDS = {"balloon", "ragdoll", "tiny", "inverse", "rocket", "jail", "morph", "jumpscare"}
-
 local function executeDefense(targetPlayerName, shouldKick)
 	if tick() < defenseArmedAt then return end
 	if not targetPlayerName or targetPlayerName == LocalPlayer.Name then return end
@@ -552,28 +524,29 @@ local function executeDefense(targetPlayerName, shouldKick)
 	local targetPlayer = findPlayerByName(targetPlayerName)
 	if not targetPlayer then return end
 
+	-- Balloon first. If the remote reports it is on cooldown, use ragdoll.
+	local sent = false
+	local balloonOk, balloonReply = sendCommand("balloon", targetPlayer)
+	if balloonOk and balloonReply ~= false then
+		sent = true
+	else
+		local ragdollOk, ragdollReply = sendCommand("ragdoll", targetPlayer)
+		if ragdollOk and ragdollReply ~= false then
+			sent = true
+		else
+			-- Last resort so defense is never silent.
+			local tinyOk = sendCommand("tiny", targetPlayer)
+			local inverseOk = sendCommand("inverse", targetPlayer)
+			sent = tinyOk or inverseOk or balloonOk or ragdollOk
+		end
+	end
+
+	if not sent then return end
+
 	punishedPlayers[targetPlayerName] = true
 	task.delay(10, function()
 		punishedPlayers[targetPlayerName] = nil
 	end)
-
-	-- Send the first few commands that are not on cooldown.
-	local sent = 0
-	for _, cmd in ipairs(DEFENSE_COMMANDS) do
-		if not isCommandOnCooldown(cmd) then
-			sendCommand(cmd, targetPlayer)
-			sent = sent + 1
-			task.wait(0.05)
-			if sent >= 3 then break end
-		end
-	end
-
-	-- Panel missing or everything showed on cooldown: still try the fast ones so
-	-- defense is never silent because of a stale/absent cooldown reading.
-	if sent == 0 then
-		sendCommand("tiny", targetPlayer)
-		sendCommand("inverse", targetPlayer)
-	end
 
 	if shouldKick and canKick() then
 		task.wait(0.1)
@@ -688,19 +661,22 @@ local AP_COMMANDS = {"ragdoll", "balloon", "inverse", "jail", "tiny", "morph", "
 local function getPlayersByDistance()
 	local character = LocalPlayer.Character
 	local hrp = character and character:FindFirstChild("HumanoidRootPart")
-	if not hrp then return {} end
+	local origin = hrp and hrp.Position
 
-	local origin = hrp.Position
 	local list = {}
 
 	for _, player in ipairs(Players:GetPlayers()) do
 		if player ~= LocalPlayer then
 			local otherCharacter = player.Character
-			local otherHrp = otherCharacter and otherCharacter:FindFirstChild("HumanoidRootPart")
-			if otherHrp then
+			if otherCharacter then
+				local otherHrp = otherCharacter:FindFirstChild("HumanoidRootPart")
+				local distance = math.huge
+				if origin and otherHrp then
+					distance = (otherHrp.Position - origin).Magnitude
+				end
 				table.insert(list, {
 					player = player,
-					distance = (otherHrp.Position - origin).Magnitude,
+					distance = distance,
 				})
 			end
 		end
@@ -725,12 +701,14 @@ local function apClosest()
 
 	for _, command in ipairs({"tiny", "rocket", "inverse"}) do
 		sendCommand(command, first)
+		task.wait(0.03)
 	end
 
 	if second then
 		for _, command in ipairs(AP_COMMANDS) do
 			if command ~= "balloon" then
 				sendCommand(command, second)
+				task.wait(0.03)
 			end
 		end
 	end
@@ -1446,10 +1424,24 @@ local function makeQuickButtonDraggable(button, key, onTap)
 	local pressStart = nil
 	local pressPos = nil
 	local moved = false
+	local lastTapAt = 0
+	local lastDragAt = 0
+	local TAP_MOVE_LIMIT = 14
 
 	local function isPress(input)
 		return input.UserInputType == Enum.UserInputType.MouseButton1
 			or input.UserInputType == Enum.UserInputType.Touch
+	end
+
+	-- Debounced so the UIS path and the GuiButton path can't double-fire.
+	local function tap()
+		pressInput = nil
+		pressStart = nil
+		pressPos = nil
+		if tick() - lastDragAt < 0.25 then return end
+		if tick() - lastTapAt < 0.2 then return end
+		lastTapAt = tick()
+		onTap()
 	end
 
 	button.InputBegan:Connect(function(input)
@@ -1470,7 +1462,9 @@ local function makeQuickButtonDraggable(button, key, onTap)
 		if not (isMouseMove or isSameTouch) then return end
 
 		local delta = input.Position - pressStart
-		if math.abs(delta.X) > 6 or math.abs(delta.Y) > 6 then
+		-- Mobile fingers jitter; a bigger threshold keeps taps from being
+		-- treated as drags on Delta/Android.
+		if math.abs(delta.X) > TAP_MOVE_LIMIT or math.abs(delta.Y) > TAP_MOVE_LIMIT then
 			moved = true
 		end
 		button.Position = UDim2.new(
@@ -1494,13 +1488,20 @@ local function makeQuickButtonDraggable(button, key, onTap)
 		pressPos = nil
 
 		if moved then
+			lastDragAt = tick()
+			moved = false
 			clampQuickButton(button)
 			quickButtonPositions[key] = captureQuickPosition(button)
 			saveConfig()
 		else
-			onTap()
+			tap()
 		end
 	end)
+
+	-- Some mobile executors swallow the UIS touch end on GuiButtons. These
+	-- fire on tap and are debounced with the path above.
+	button.Activated:Connect(tap)
+	button.MouseButton1Click:Connect(tap)
 end
 
 local leaveButton = createQuickButton(
@@ -1527,7 +1528,7 @@ makeQuickButtonDraggable(apButton, "ApClosest", function()
 	local label = apButton.Text
 	apButton.Text = "..."
 	task.spawn(function()
-		apClosest()
+		pcall(apClosest)
 		apButton.Text = label
 		apBusy = false
 	end)
