@@ -656,8 +656,6 @@ end
 --=====================================================================
 -- Quick action: AP closest
 --=====================================================================
-local AP_COMMANDS = {"ragdoll", "balloon", "inverse", "jail", "tiny", "morph", "jumpscare", "rocket"}
-
 local function getPlayersByDistance()
 	local character = LocalPlayer.Character
 	local hrp = character and character:FindFirstChild("HumanoidRootPart")
@@ -692,7 +690,6 @@ end
 local function apClosest()
 	local closest = getPlayersByDistance()
 	local first = closest[1] and closest[1].player
-	local second = closest[2] and closest[2].player
 
 	if not first then
 		warn("Rez's Defender: no players nearby")
@@ -701,16 +698,6 @@ local function apClosest()
 
 	for _, command in ipairs({"tiny", "rocket", "inverse"}) do
 		sendCommand(command, first)
-		task.wait(0.03)
-	end
-
-	if second then
-		for _, command in ipairs(AP_COMMANDS) do
-			if command ~= "balloon" then
-				sendCommand(command, second)
-				task.wait(0.03)
-			end
-		end
 	end
 end
 
@@ -855,8 +842,8 @@ local function applyESP(model, color, category, player)
 		highlight.Name = "RezESP"
 		highlight.Adornee = model
 		highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-		highlight.FillTransparency = 0.65
-		highlight.OutlineTransparency = 0.15
+		highlight.FillTransparency = 1
+		highlight.OutlineTransparency = 0
 		highlight.Parent = getESPFolder()
 		record = { highlight = highlight }
 		espHighlights[model] = record
@@ -1522,8 +1509,12 @@ makeQuickButtonDraggable(leaveButton, "Leave", function()
 end)
 
 local apBusy = false
+local apLastRunAt = 0
 makeQuickButtonDraggable(apButton, "ApClosest", function()
 	if apBusy then return end
+	-- Guards against a duplicate tap event starting a second cycle.
+	if tick() - apLastRunAt < 1 then return end
+	apLastRunAt = tick()
 	apBusy = true
 	local label = apButton.Text
 	apButton.Text = "..."
