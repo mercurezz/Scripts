@@ -1,13 +1,7 @@
---=====================================================================
--- Rez's Defender
--- Detects who is stealing from your base and punishes them.
---=====================================================================
-
 if not game:IsLoaded() then
 	game.Loaded:Wait()
 end
 
--- // Services //
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -23,50 +17,785 @@ end
 
 local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 
--- Forward declarations (created in the GUI section)
 local screenGui
 local miniPanel
 local clampPanel
 
---=====================================================================
--- Command sending
---=====================================================================
 local ADMIN_UUID = "31e22262-a1a7-4f5f-b66c-551d0b72bbc5"
--- Exact remote logic from the working script: Net child 148, else 147.
--- Commands are sent immediately (no queue), matching the working mobile script.
-local function deliverCommand(command, targetPlayer)
-	local packages = ReplicatedStorage:FindFirstChild("Packages")
-	local net = packages and packages:FindFirstChild("Net")
-	if not net then return false end
+local ADMIN_REMOTE_CANDIDATES = {
+	{ remote = "1558a067-b6e6-434b-9d08-15c86e074019", key = "31e22262-a1a7-4f5f-b66c-551d0b72bbc5" },
+	{ remote = "7f75af2a-1216-4237-b376-083f07f000c9", key = "5de09977-5fee-4669-bf61-a08ed7c0d38f" },
+	{ remote = "a434c202-a33e-49b9-80a0-4957c24b60b8", key = "fcec6acb-8d1e-4fa1-8d84-fbe0f52f5f0c" },
+}
 
-	local children = net:GetChildren()
-	local remote = children[148]
-	if remote and remote:IsA("RemoteFunction") then
-		local ok, reply = pcall(function()
-			return remote:InvokeServer(ADMIN_UUID, targetPlayer, command)
-		end)
-		if ok then return true, reply end
+local shaConstants = {
+	1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+	3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+	3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+	2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+	666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+	2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+	430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+	1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298,
+}
+local shaWords = {}
+for i = 1, 64 do
+	shaWords[i] = 0
+end
+
+local function sha256Blocks(hash, message, first, last)
+	local band, bxor, bnot = bit32.band, bit32.bxor, bit32.bnot
+	local rrotate, rshift = bit32.rrotate, bit32.rshift
+
+	for offset = first or 1, last or #message, 64 do
+		for index = 1, 16 do
+			local position = offset + (index - 1) * 4
+			local a, b, c, d = string.byte(message, position, position + 3)
+			shaWords[index] = a * 16777216 + b * 65536 + c * 256 + d
+		end
+		for index = 17, 64 do
+			local a, b = shaWords[index - 15], shaWords[index - 2]
+			local small0 = bxor(rrotate(a, 7), rrotate(a, 18), rshift(a, 3))
+			local small1 = bxor(rrotate(b, 17), rrotate(b, 19), rshift(b, 10))
+			shaWords[index] = (shaWords[index - 16] + small0 + shaWords[index - 7] + small1) % 4294967296
+		end
+		local a, b, c, d, e, f, g, h = hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7], hash[8]
+		for index = 1, 64 do
+			local sum1 = bxor(rrotate(e, 6), rrotate(e, 11), rrotate(e, 25))
+			local choice = bxor(band(e, f), band(bnot(e), g))
+			local temp1 = (h + sum1 + choice + shaConstants[index] + shaWords[index]) % 4294967296
+			local sum0 = bxor(rrotate(a, 2), rrotate(a, 13), rrotate(a, 22))
+			local majority = bxor(band(a, b), band(a, c), band(b, c))
+			local temp2 = (sum0 + majority) % 4294967296
+			h, g, f, e, d, c, b, a =
+				g, f, e, (d + temp1) % 4294967296, c, b, a, (temp1 + temp2) % 4294967296
+		end
+		hash[1] = (hash[1] + a) % 4294967296
+		hash[2] = (hash[2] + b) % 4294967296
+		hash[3] = (hash[3] + c) % 4294967296
+		hash[4] = (hash[4] + d) % 4294967296
+		hash[5] = (hash[5] + e) % 4294967296
+		hash[6] = (hash[6] + f) % 4294967296
+		hash[7] = (hash[7] + g) % 4294967296
+		hash[8] = (hash[8] + h) % 4294967296
+	end
+end
+
+local function be32(n)
+	return string.char(
+		math.floor(n / 16777216) % 256,
+		math.floor(n / 65536) % 256,
+		math.floor(n / 256) % 256,
+		n % 256
+	)
+end
+
+local function sha256Hex(data)
+	local hash = {
+		1779033703, 3144134277, 1013904242, 2773480762,
+		1359893119, 2600822924, 528734635, 1541459225,
+	}
+	local length = #data
+	local rem = length % 64
+	if length >= 64 then
+		sha256Blocks(hash, data, 1, length - rem)
+	end
+	local partial = rem == 0 and "" or string.sub(data, -rem)
+	local padded = partial .. "\128" .. string.rep("\0", (64 - rem - 9) % 64)
+		.. be32(math.floor(length / 536870912))
+		.. be32((length * 8) % 4294967296)
+	sha256Blocks(hash, padded, 1, #padded)
+	local parts = {}
+	for i = 1, 8 do
+		parts[i] = string.format("%08x", hash[i])
+	end
+	return table.concat(parts)
+end
+
+local jobIdOrZero = game.JobId ~= "" and game.JobId or "00000000-0000-0000-0000-000000000000"
+local hashSalt = "36bc48de-ccc6-4666-af4b-7d3bd46d6aa7" .. jobIdOrZero
+local jobIdOffsets = {}
+for i = 1, #jobIdOrZero do
+	jobIdOffsets[i] = string.byte(jobIdOrZero, i) % 95
+end
+
+local function encodeRemoteName(rawName)
+	local chars = {}
+	local offsetIdx = 0
+	for i = 1, #rawName do
+		local b = string.byte(rawName, i)
+		if b == 47 then
+			chars[i] = string.char(b)
+		else
+			chars[i] = string.char(32 + (b - 32 + jobIdOffsets[offsetIdx % #jobIdOrZero + 1]) % 95)
+			offsetIdx = offsetIdx + 1
+		end
+	end
+	return table.concat(chars)
+end
+
+local remoteHashCache = {}
+local function hashRemoteName(remoteName, prefix)
+	local digest = remoteHashCache[remoteName]
+	if not digest then
+		digest = sha256Hex(encodeRemoteName(remoteName) .. hashSalt)
+		remoteHashCache[remoteName] = digest
+	end
+	return prefix .. digest
+end
+
+local AUTH_ANCHOR_NAME = "RF/a0e78691-cb9b-4efc-ac08-9c06fea70059"
+local ADMIN_KEY_FALLBACK = "fcec6acb-8d1e-4fa1-8d84-fbe0f52f5f0c"
+local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
+
+local hashVariants = {
+	function(encoded, raw) return sha256Hex(encoded .. hashSalt) end,
+	function(encoded, raw) return sha256Hex(encoded .. "36bc48de-ccc6-4666-af4b-7d3bd46d6aa7") end,
+	function(encoded, raw) return sha256Hex(raw .. hashSalt) end,
+	function(encoded, raw) return sha256Hex(raw .. "36bc48de-ccc6-4666-af4b-7d3bd46d6aa7") end,
+	function(encoded, raw) return sha256Hex("36bc48de-ccc6-4666-af4b-7d3bd46d6aa7" .. jobIdOrZero .. encoded) end,
+	function(encoded, raw) return sha256Hex("36bc48de-ccc6-4666-af4b-7d3bd46d6aa7" .. encoded) end,
+	function(encoded, raw) return sha256Hex("36bc48de-ccc6-4666-af4b-7d3bd46d6aa7" .. raw) end,
+	function(encoded, raw) return sha256Hex(jobIdOrZero .. encoded .. "36bc48de-ccc6-4666-af4b-7d3bd46d6aa7") end,
+}
+
+local KNOWN_ADMIN_KEYS = {}
+local KNOWN_ADMIN_REMOTES = {}
+for _, entry in ipairs(ADMIN_REMOTE_CANDIDATES) do
+	KNOWN_ADMIN_KEYS[entry.key] = true
+	KNOWN_ADMIN_REMOTES[entry.remote] = true
+end
+KNOWN_ADMIN_KEYS[ADMIN_UUID] = true
+KNOWN_ADMIN_KEYS[ADMIN_KEY_FALLBACK] = true
+
+local cachedAdminRemote = nil
+local cachedAdminKey = nil
+local lastRemoteWarnAt = 0
+local lastResolveDiag = ""
+local lastIntrospectAt = 0
+
+local function warnAdminRemote(message)
+	if tick() - lastRemoteWarnAt < 5 then return end
+	lastRemoteWarnAt = tick()
+	warn("Rez's Defender: " .. message)
+end
+
+local function getAdminNet()
+	local packages = ReplicatedStorage:FindFirstChild("Packages")
+	return packages and packages:FindFirstChild("Net")
+end
+
+local function isNetRemote(value, net)
+	return typeof(value) == "Instance"
+		and value:IsA("RemoteFunction")
+		and (net == nil or value.Parent == net)
+end
+
+local function isUuidString(value)
+	return type(value) == "string" and #value == 36 and value:match(UUID_PATTERN) ~= nil
+end
+
+local function getExecutorFn(name)
+	if type(debug) == "table" and type(debug[name]) == "function" then
+		return debug[name]
+	end
+	local ok, fn = pcall(function()
+		return _G[name]
+	end)
+	if ok and type(fn) == "function" then
+		return fn
+	end
+	if type(getgenv) == "function" then
+		local okEnv, env = pcall(getgenv)
+		if okEnv and type(env) == "table" and type(env[name]) == "function" then
+			return env[name]
+		end
+	end
+	if type(getfenv) == "function" then
+		local okEnv, env = pcall(getfenv, 0)
+		if okEnv and type(env) == "table" and type(env[name]) == "function" then
+			return env[name]
+		end
+	end
+	return nil
+end
+
+local adminPanelGui = {}
+
+function adminPanelGui.getRefs()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	local root = playerGui and playerGui:FindFirstChild("AdminPanel")
+	if not root then return nil, nil end
+	local panel = root:FindFirstChild("AdminPanel") or root
+	return root, panel
+end
+
+function adminPanelGui.fireConnection(connection)
+	if connection == nil then return false end
+	local okEnabled, enabled = pcall(function() return connection.Enabled end)
+	if okEnabled and enabled == false then return false end
+
+	local okFire, fireFn = pcall(function() return connection.Fire end)
+	if okFire and type(fireFn) == "function" then
+		local ok = pcall(function() connection:Fire() end)
+		if ok then return true end
 	end
 
-	remote = children[147]
-	if remote and remote:IsA("RemoteFunction") then
-		local ok, reply = pcall(function()
-			return remote:InvokeServer(ADMIN_UUID, targetPlayer, command)
-		end)
-		if ok then return true, reply end
+	local okFunction, fn = pcall(function() return connection.Function end)
+	if okFunction and type(fn) == "function" then
+		local ok = pcall(fn)
+		if ok then return true end
 	end
 
 	return false
 end
 
+function adminPanelGui.getConnectionsFn()
+	local okDirect, directFn = pcall(function() return getconnections end)
+	if okDirect and type(directFn) == "function" then
+		return directFn
+	end
+	return getExecutorFn("getconnections")
+end
+
+function adminPanelGui.getFiresignalFn()
+	local okDirect, directFn = pcall(function() return firesignal end)
+	if okDirect and type(directFn) == "function" then
+		return directFn
+	end
+	return getExecutorFn("firesignal")
+end
+
+function adminPanelGui.getSignalConnections(signal)
+	local getconnectionsFn = adminPanelGui.getConnectionsFn()
+	if not getconnectionsFn then return nil end
+	local ok, connections = pcall(getconnectionsFn, signal)
+	if not ok or type(connections) ~= "table" then return nil end
+	return connections
+end
+
+function adminPanelGui.fireSignal(signal)
+	local firesignalFn = adminPanelGui.getFiresignalFn()
+	if not firesignalFn then return false end
+	local ok = pcall(firesignalFn, signal)
+	return ok
+end
+
+function adminPanelGui.pressButton(button)
+	if not button or not button.Parent then return false end
+
+	local signals = {}
+	for _, name in ipairs({"Activated", "MouseButton1Click"}) do
+		local ok, signal = pcall(function() return button[name] end)
+		if ok and signal ~= nil then
+			signals[#signals + 1] = signal
+		end
+	end
+	if #signals == 0 then return false end
+
+	local inspected = 0
+	local hadConnections = false
+	local fired = false
+	for _, signal in ipairs(signals) do
+		local connections = adminPanelGui.getSignalConnections(signal)
+		if connections then
+			inspected = inspected + 1
+			if #connections > 0 then
+				hadConnections = true
+				for _, connection in ipairs(connections) do
+					if adminPanelGui.fireConnection(connection) then
+						fired = true
+					end
+				end
+			end
+		end
+	end
+	if fired then return true end
+
+	local firesignalFn = adminPanelGui.getFiresignalFn()
+	if firesignalFn and (inspected == 0 or hadConnections) then
+		for _, signal in ipairs(signals) do
+			if adminPanelGui.fireSignal(signal) then
+				fired = true
+			end
+		end
+	end
+	return fired
+end
+
+function adminPanelGui.normalizeText(text)
+	if type(text) ~= "string" then return "" end
+	local value = text:lower()
+	value = value:gsub("^%s+", ""):gsub("%s+$", "")
+	value = value:gsub("^;+", "")
+	value = value:gsub("^%s+", ""):gsub("%s+$", "")
+	return value
+end
+
+function adminPanelGui.findCommandButton(panel, command)
+	if not panel then return nil end
+	local content = panel:FindFirstChild("Content")
+	local scope = content and content:FindFirstChild("ScrollingFrame") or panel
+	if not scope then return nil end
+	local want = adminPanelGui.normalizeText(command)
+	if want == "" then return nil end
+
+	local ok, descendants = pcall(function() return scope:GetDescendants() end)
+	if not ok or not descendants then return nil end
+
+	for _, button in ipairs(descendants) do
+		if button:IsA("GuiButton") and button.Name ~= "Template" then
+			if adminPanelGui.normalizeText(button.Name) == want then
+				return button
+			end
+			if button:IsA("TextButton") and adminPanelGui.normalizeText(button.Text) == want then
+				return button
+			end
+			local commandLabel = button:FindFirstChild("Command")
+			if commandLabel and commandLabel:IsA("TextLabel")
+				and adminPanelGui.normalizeText(commandLabel.Text) == want then
+				return button
+			end
+		end
+	end
+	return nil
+end
+
+function adminPanelGui.findPlayerButton(scope, target)
+	if not scope or not target then return nil end
+	local targetUserId = target.UserId
+	local targetName = target.Name
+	local targetDisplay = target.DisplayName
+
+	local displayUnique = true
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= target and player.DisplayName == targetDisplay then
+			displayUnique = false
+			break
+		end
+	end
+
+	local ok, descendants = pcall(function() return scope:GetDescendants() end)
+	if not ok or not descendants then return nil end
+
+	local fallback, bestRank = nil, 0
+	for _, button in ipairs(descendants) do
+		if button:IsA("GuiButton") and button.Name ~= "Template" then
+			local attrUserId = nil
+			pcall(function() attrUserId = button:GetAttribute("UserId") end)
+			if tonumber(attrUserId) == targetUserId or attrUserId == targetName then
+				return button
+			end
+
+			local attrPlayer = nil
+			pcall(function()
+				attrPlayer = button:GetAttribute("Player") or button:GetAttribute("PlayerName")
+			end)
+			if attrPlayer == targetName or attrPlayer == targetDisplay then
+				return button
+			end
+
+			if button.Name == tostring(targetUserId) or button.Name == targetName then
+				return button
+			end
+
+			local score = 0
+			local function check(text)
+				if type(text) ~= "string" or text == "" then return end
+				local value = text:gsub("^%s+", ""):gsub("%s+$", "")
+				if value == targetName or value == "@" .. targetName
+					or value == tostring(targetUserId) then
+					score = math.max(score, 3)
+				elseif displayUnique and (value == targetDisplay or value == "@" .. targetDisplay) then
+					score = math.max(score, 2)
+				elseif value == targetDisplay .. " (@" .. targetName .. ")"
+					or value == targetDisplay .. " @" .. targetName then
+					score = math.max(score, 3)
+				end
+			end
+
+			if button:IsA("TextButton") then check(button.Text) end
+			local okLabels, labels = pcall(function() return button:GetDescendants() end)
+			if okLabels and labels then
+				for _, label in ipairs(labels) do
+					if label:IsA("TextLabel") then check(label.Text) end
+				end
+			end
+
+			if score > bestRank then
+				fallback, bestRank = button, score
+			end
+		end
+	end
+	return fallback
+end
+
+function adminPanelGui.findProfilesScope(panel, root)
+	local profiles = nil
+	if panel then
+		profiles = panel:FindFirstChild("Profiles")
+	end
+	if not profiles and root and root ~= panel then
+		profiles = root:FindFirstChild("Profiles")
+	end
+	if not profiles and panel then
+		local ok, found = pcall(function() return panel:FindFirstChild("Profiles", true) end)
+		if ok then profiles = found end
+	end
+	if not profiles and root and root ~= panel then
+		local ok, found = pcall(function() return root:FindFirstChild("Profiles", true) end)
+		if ok then profiles = found end
+	end
+	if profiles then
+		return profiles:FindFirstChild("ScrollingFrame") or profiles
+	end
+	return panel
+end
+
+function adminPanelGui.sendCommand(command, targetPlayer)
+	if not command or not targetPlayer or not targetPlayer.Parent then return false end
+	local root, panel = adminPanelGui.getRefs()
+	if not panel then return false end
+	local cmdButton = adminPanelGui.findCommandButton(panel, command)
+	if not cmdButton then return false end
+
+	local fired = false
+	local wasVisible = nil
+	local rootWasEnabled = nil
+	pcall(function()
+		wasVisible = panel.Visible
+		panel.Visible = true
+		if root and root ~= panel and root:IsA("ScreenGui") then
+			rootWasEnabled = root.Enabled
+			if not root.Enabled then
+				root.Enabled = true
+			end
+		end
+
+		if not adminPanelGui.pressButton(cmdButton) then return end
+		task.wait(0.02)
+
+		local playerButton = adminPanelGui.findPlayerButton(
+			adminPanelGui.findProfilesScope(panel, root), targetPlayer
+		)
+		if not playerButton then
+			task.wait(0.02)
+			playerButton = adminPanelGui.findPlayerButton(
+				adminPanelGui.findProfilesScope(panel, root), targetPlayer
+			)
+		end
+		if not playerButton then
+			playerButton = adminPanelGui.findPlayerButton(panel, targetPlayer)
+		end
+
+		if playerButton and playerButton ~= cmdButton and adminPanelGui.pressButton(playerButton) then
+			fired = true
+		end
+		task.wait(0.03)
+	end)
+
+	pcall(function()
+		if wasVisible ~= nil then
+			panel.Visible = wasVisible
+		end
+		if root and root ~= panel and root:IsA("ScreenGui") and rootWasEnabled ~= nil then
+			root.Enabled = rootWasEnabled
+		end
+	end)
+
+	return fired
+end
+
+local function resolveAnchoredAdminRemote(net)
+	local children = net:GetChildren()
+	for index, child in ipairs(children) do
+		local name = child.Name
+		if name == AUTH_ANCHOR_NAME or name == "a0e78691-cb9b-4efc-ac08-9c06fea70059" then
+			local actual = children[index + 1]
+			if isNetRemote(actual, net) then
+				return actual, ADMIN_KEY_FALLBACK
+			end
+		end
+	end
+	return nil
+end
+
+local function resolveHashedAdminRemote(net)
+	for _, entry in ipairs(ADMIN_REMOTE_CANDIDATES) do
+		local direct = net:FindFirstChild("RF/" .. entry.remote)
+		if isNetRemote(direct, net) then
+			return direct, entry.key
+		end
+	end
+
+	for _, entry in ipairs(ADMIN_REMOTE_CANDIDATES) do
+		local okEnc, encoded = pcall(encodeRemoteName, entry.remote)
+		if okEnc and type(encoded) == "string" then
+			for _, variant in ipairs(hashVariants) do
+				local ok, digest = pcall(variant, encoded, entry.remote)
+				if ok and type(digest) == "string" then
+					local remote = net:FindFirstChild("RF/" .. digest)
+					if isNetRemote(remote, net) then
+						return remote, entry.key
+					end
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function scanValueForRemote(root, net, maxDepth, budget)
+	local seen = {}
+	local function walk(value, depth)
+		if budget.nodes <= 0 then return nil end
+		budget.nodes = budget.nodes - 1
+		local kind = typeof(value)
+		if kind == "Instance" then
+			if isNetRemote(value, net) then return value end
+			return nil
+		elseif kind == "string" then
+			if isUuidString(value) then budget.uuids[value] = true end
+			return nil
+		elseif kind == "function" then
+			if depth >= maxDepth then return nil end
+			local getups = getExecutorFn("getupvalues")
+			if getups then
+				local ok, ups = pcall(getups, value)
+				if ok and type(ups) == "table" then
+					for _, item in pairs(ups) do
+						local found = walk(item, depth + 1)
+						if found then return found end
+					end
+				end
+			end
+			return nil
+		elseif kind == "table" then
+			if seen[value] or depth >= maxDepth then return nil end
+			seen[value] = true
+			local count = 0
+			for _, item in pairs(value) do
+				count = count + 1
+				if count > 250 then break end
+				local found = walk(item, depth + 1)
+				if found then return found end
+			end
+			return nil
+		end
+		return nil
+	end
+	return walk(root, 0)
+end
+
+local function selectKnownKey(localUuids, allUuids)
+	if localUuids and localUuids[ADMIN_KEY_FALLBACK] then return ADMIN_KEY_FALLBACK end
+	for _, entry in ipairs(ADMIN_REMOTE_CANDIDATES) do
+		if (localUuids and localUuids[entry.key]) or (allUuids and allUuids[entry.key]) then
+			return entry.key
+		end
+	end
+	return nil
+end
+
+local function inspectAdminFunction(fn, net, budget, results)
+	local getconsts = getExecutorFn("getconstants")
+	if not getconsts then return end
+	local okConsts, consts = pcall(getconsts, fn)
+	if not okConsts or type(consts) ~= "table" then return end
+
+	local hasInvoke = false
+	local hasAdminId = false
+	local localUuids = {}
+	for _, value in pairs(consts) do
+		if value == "InvokeServer" or value == "invokeServer" then
+			hasInvoke = true
+		elseif type(value) == "string" and isUuidString(value) then
+			budget.uuids[value] = true
+			localUuids[value] = true
+			if KNOWN_ADMIN_KEYS[value] or KNOWN_ADMIN_REMOTES[value] then
+				hasAdminId = true
+			end
+		end
+	end
+	if not hasInvoke and not hasAdminId then return end
+
+	local getups = getExecutorFn("getupvalues")
+	if not getups then return end
+	local okUps, ups = pcall(getups, fn)
+	if not okUps or type(ups) ~= "table" then return end
+
+	for _, value in pairs(ups) do
+		local remote = scanValueForRemote(value, net, 4, budget)
+		if remote then
+			local keyFound = selectKnownKey(localUuids, budget.uuids)
+			results[#results + 1] = {
+				remote = remote,
+				score = (hasAdminId or keyFound) and 2 or 1,
+				key = keyFound,
+			}
+			return
+		end
+	end
+end
+
+local function inspectModuleFunctions(root, net, budget, results)
+	local seenTables = {}
+	local seenFunctions = {}
+	local getprotos = getExecutorFn("getprotos")
+
+	local function walk(value, depth)
+		if depth > 5 or type(value) ~= "table" or seenTables[value] then return end
+		seenTables[value] = true
+		for _, item in pairs(value) do
+			if type(item) == "function" then
+				if not seenFunctions[item] then
+					seenFunctions[item] = true
+					inspectAdminFunction(item, net, budget, results)
+				end
+				if getprotos then
+					local ok, protos = pcall(getprotos, item)
+					if ok and type(protos) == "table" then
+						for _, proto in pairs(protos) do
+							if type(proto) == "function" and not seenFunctions[proto] then
+								seenFunctions[proto] = true
+								inspectAdminFunction(proto, net, budget, results)
+							end
+						end
+					end
+				end
+			elseif type(item) == "table" then
+				walk(item, depth + 1)
+			end
+		end
+	end
+	walk(root, 0)
+end
+
+local function resolveIntrospectedAdminRemote(net)
+	local results = {}
+	local budget = { nodes = 4000, uuids = {} }
+
+	local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+	local adminController = controllers and controllers:FindFirstChild("AdminPanelController")
+	if adminController then
+		local okRequire, controller = pcall(require, adminController)
+		if okRequire and type(controller) == "table" then
+			inspectModuleFunctions(controller, net, budget, results)
+		end
+	end
+
+	if #results == 0 then
+		local getgcFn = getExecutorFn("getgc")
+		if getgcFn then
+			local okGc, funcs = pcall(getgcFn, false)
+			if okGc and type(funcs) == "table" then
+				local checked = 0
+				for _, value in ipairs(funcs) do
+					if type(value) == "function" then
+						checked = checked + 1
+						if checked > 8000 or budget.nodes <= 0 then break end
+						inspectAdminFunction(value, net, budget, results)
+					end
+				end
+			end
+		end
+	end
+
+	if #results == 0 then return nil end
+
+	table.sort(results, function(a, b)
+		return a.score > b.score
+	end)
+	local best = results[1]
+	local key = best.key or ADMIN_KEY_FALLBACK
+	if not best.key then
+		for _, entry in ipairs(ADMIN_REMOTE_CANDIDATES) do
+			if budget.uuids[entry.key] then
+				key = entry.key
+				break
+			end
+		end
+	end
+	return best.remote, key
+end
+
+local function resolveAdminRemote()
+	if cachedAdminRemote and cachedAdminRemote.Parent then
+		return cachedAdminRemote, cachedAdminKey
+	end
+	cachedAdminRemote = nil
+	cachedAdminKey = nil
+
+	local net = getAdminNet()
+	if not net then
+		lastResolveDiag = "Net folder missing"
+		return nil
+	end
+	lastResolveDiag = "Net children=" .. tostring(#net:GetChildren())
+
+	for _, resolver in ipairs({ resolveHashedAdminRemote, resolveAnchoredAdminRemote }) do
+		local ok, remote, key = pcall(resolver, net)
+		if ok and isNetRemote(remote, net) then
+			cachedAdminRemote = remote
+			cachedAdminKey = key or ADMIN_KEY_FALLBACK
+			return cachedAdminRemote, cachedAdminKey
+		end
+	end
+
+	if lastIntrospectAt == 0 or tick() - lastIntrospectAt >= 5 then
+		lastIntrospectAt = tick()
+		local ok, remote, key = pcall(resolveIntrospectedAdminRemote, net)
+		if ok and isNetRemote(remote, net) then
+			cachedAdminRemote = remote
+			cachedAdminKey = key or ADMIN_KEY_FALLBACK
+			return cachedAdminRemote, cachedAdminKey
+		end
+	end
+
+	local children = net:GetChildren()
+	for _, index in ipairs({146, 147, 148}) do
+		local child = children[index]
+		if isNetRemote(child, net) then
+			cachedAdminRemote = child
+			cachedAdminKey = ADMIN_UUID
+			return cachedAdminRemote, cachedAdminKey
+		end
+	end
+
+	return nil
+end
+
+local function deliverCommand(command, targetPlayer)
+	if not command or not targetPlayer then return false end
+
+	local remote, key = resolveAdminRemote()
+	if not remote then
+		warnAdminRemote("admin remote not found" .. (lastResolveDiag ~= "" and (" (" .. lastResolveDiag .. ")") or ""))
+		return false
+	end
+
+	local ok, reply = pcall(function()
+		return remote:InvokeServer(key or ADMIN_UUID, targetPlayer, command)
+	end)
+	if not ok then
+		cachedAdminRemote = nil
+		cachedAdminKey = nil
+		warnAdminRemote("admin command failed: " .. tostring(reply))
+		return false
+	end
+
+	return true, reply
+end
+
 local function sendCommand(command, targetPlayer)
 	if not command or not targetPlayer then return false end
+	if adminPanelGui.sendCommand(command, targetPlayer) then
+		return true, true
+	end
 	return deliverCommand(command, targetPlayer)
 end
 
---=====================================================================
--- Settings + JSON config
---=====================================================================
 local CONFIG_FOLDER = "RezDefender"
 local CONFIG_FILE = CONFIG_FOLDER .. "/settings.json"
 
@@ -78,6 +807,7 @@ local infiniteJumpEnabled = false
 local kickOnStealEnabled = false
 local playerESPEnabled = false
 local cloneESPEnabled = false
+local aimbotEnabled = false
 local quickButtonPositions = {}
 
 local function loadConfig()
@@ -103,6 +833,7 @@ local function loadConfig()
 	if type(data.kickOnStealEnabled) == "boolean" then kickOnStealEnabled = data.kickOnStealEnabled end
 	if type(data.playerESPEnabled) == "boolean" then playerESPEnabled = data.playerESPEnabled end
 	if type(data.cloneESPEnabled) == "boolean" then cloneESPEnabled = data.cloneESPEnabled end
+	if type(data.aimbotEnabled) == "boolean" then aimbotEnabled = data.aimbotEnabled end
 
 	if type(data.quickButtonPositions) == "table" then
 		for name, pos in pairs(data.quickButtonPositions) do
@@ -125,6 +856,7 @@ local function saveConfig()
 		kickOnStealEnabled = kickOnStealEnabled,
 		playerESPEnabled = playerESPEnabled,
 		cloneESPEnabled = cloneESPEnabled,
+		aimbotEnabled = aimbotEnabled,
 		quickButtonPositions = quickButtonPositions,
 	}
 	pcall(function()
@@ -137,23 +869,13 @@ end
 
 loadConfig()
 
---=====================================================================
--- State
---=====================================================================
 local punishedPlayers = {}
 local antiTPCooldowns = {}
 local notificationRemote = nil
--- When the local player gets a steal notification, we briefly treat it as
--- proof that someone is stealing from THIS player.
 local localStealAlertAt = 0
 local notifiedThiefName = nil
--- Small grace window so stale/laggy data right after joining or toggling on
--- can't punish someone before the game has settled.
 local defenseArmedAt = tick() + 5
 
---=====================================================================
--- Detection helpers
---=====================================================================
 local function findMyPlot()
 	local plotsFolder = workspace:FindFirstChild("Plots")
 	if not plotsFolder then return nil end
@@ -250,8 +972,6 @@ local function findPlayerByName(name)
 	return nil
 end
 
--- The game flags thieves with these attributes. Only players the game
--- actually flags are ever punished, so nobody random gets hit.
 local STEALING_ATTRS = {"StealingPlayer", "Stealing"}
 
 local function isStealing(player)
@@ -303,7 +1023,6 @@ local function podiumPosition(podium)
 	return ok and position or nil
 end
 
--- Every brainrot podium in the local player's plot.
 local function getMyBrainrotPositions(myPlot)
 	local positions = {}
 	if not myPlot then return positions end
@@ -326,7 +1045,6 @@ local function isStealState(prompt)
 	return type(state) == "string" and string.find(string.lower(state), "steal", 1, true) ~= nil
 end
 
--- The podiums in the local player's plot the game currently marks as "Steal".
 local function getLocalStealPoints(myPlot)
 	local points = {}
 	if not myPlot then return points end
@@ -357,13 +1075,10 @@ local function getLocalStealPoints(myPlot)
 	return points
 end
 
--- Only returns a player who is stealing from THIS player's plot.
--- Someone stealing from another player is not at our brainrots, so ignored.
 local function identifyThief(myPlot)
 	myPlot = myPlot or findMyPlot()
 	if not myPlot then return nil end
 
-	-- If a steal notification named a player, that is our thief.
 	if notifiedThiefName and (tick() - localStealAlertAt) <= 5 then
 		local hintedPlayer = findPlayerByName(notifiedThiefName)
 		if hintedPlayer and isStealing(hintedPlayer) then
@@ -375,8 +1090,6 @@ local function identifyThief(myPlot)
 	local recentAlert = (tick() - localStealAlertAt) <= 5
 
 	if #stealPoints > 0 or recentAlert then
-		-- If we know the exact brainrot being stolen, only check that spot.
-		-- Otherwise check all of our brainrots.
 		local focusPoints = #stealPoints > 0 and stealPoints or getMyBrainrotPositions(myPlot)
 
 		local nearestFlagged, flaggedDistance = nil, math.huge
@@ -403,25 +1116,19 @@ local function identifyThief(myPlot)
 			end
 		end
 
-		-- A player the game flags as stealing at one of our brainrots.
 		if nearestFlagged and flaggedDistance <= 30 then
 			return nearestFlagged
 		end
 
-		-- The game confirmed our brainrot is being stolen: use the closest
-		-- player at that exact brainrot (covers a delayed steal flag).
 		if #stealPoints > 0 and nearestPlayer and nearestDistance <= 20 then
 			return nearestPlayer
 		end
 
-		-- Notification path: closest player standing on one of our brainrots.
 		if recentAlert and nearestPlayer and nearestDistance <= 12 then
 			return nearestPlayer
 		end
 	end
 
-	-- Fallback: the game flags this player as stealing and they are physically
-	-- inside the local player's plot. Players stealing elsewhere are outside.
 	local hitbox = myPlot:FindFirstChild("StealHitbox", true)
 	local plotPosition = getPlotPosition(myPlot)
 
@@ -474,7 +1181,6 @@ local function isStealingFromMyPlot(player, myPlot)
 		end
 	end
 
-	-- Fallback: flagged as stealing and physically inside this plot.
 	if isStealing(player) then
 		local hitbox = myPlot:FindFirstChild("StealHitbox", true)
 		if hitbox and hitbox:IsA("BasePart") then
@@ -493,15 +1199,12 @@ local function isStealingFromMyPlot(player, myPlot)
 	return false
 end
 
--- The game shows a visible "Timer" under each admin command while it is on
--- cooldown. Use that to decide which punishment to send.
 local function isCommandOnCooldown(cmdName)
+	local _, panel = adminPanelGui.getRefs()
+	if not panel then return false end
 	local ok, onCooldown = pcall(function()
-		local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
-		local adminGui = playerGui and playerGui:FindFirstChild("AdminPanel")
-		local panel = adminGui and adminGui:FindFirstChild("AdminPanel")
-		local content = panel and panel:FindFirstChild("Content")
-		local scrolling = content and content:FindFirstChild("ScrollingFrame")
+		local content = panel:FindFirstChild("Content")
+		local scrolling = content and content:FindFirstChild("ScrollingFrame") or panel
 		local cmd = scrolling and scrolling:FindFirstChild(cmdName)
 		if not cmd then return false end
 		if cmd:GetAttribute("OnCooldown") == true then return true end
@@ -511,9 +1214,6 @@ local function isCommandOnCooldown(cmdName)
 	return ok and onCooldown == true
 end
 
---=====================================================================
--- Punishment
---=====================================================================
 local function executeDefense(targetPlayerName, shouldKick)
 	if tick() < defenseArmedAt then return end
 	if not targetPlayerName or targetPlayerName == LocalPlayer.Name then return end
@@ -524,20 +1224,25 @@ local function executeDefense(targetPlayerName, shouldKick)
 	local targetPlayer = findPlayerByName(targetPlayerName)
 	if not targetPlayer then return end
 
-	-- Balloon first. If the remote reports it is on cooldown, use ragdoll.
 	local sent = false
 	local balloonOk, balloonReply = sendCommand("balloon", targetPlayer)
-	if balloonOk and balloonReply ~= false then
+	if balloonOk and balloonReply then
 		sent = true
 	else
 		local ragdollOk, ragdollReply = sendCommand("ragdoll", targetPlayer)
-		if ragdollOk and ragdollReply ~= false then
+		if ragdollOk and ragdollReply then
 			sent = true
 		else
-			-- Last resort so defense is never silent.
-			local tinyOk = sendCommand("tiny", targetPlayer)
-			local inverseOk = sendCommand("inverse", targetPlayer)
-			sent = tinyOk or inverseOk or balloonOk or ragdollOk
+			local tinyOk, tinyReply = sendCommand("tiny", targetPlayer)
+			if tinyOk and tinyReply then
+				sent = true
+			end
+			if not sent then
+				local inverseOk, inverseReply = sendCommand("inverse", targetPlayer)
+				if inverseOk and inverseReply then
+					sent = true
+				end
+			end
 		end
 	end
 
@@ -575,17 +1280,9 @@ local function executeAntiTP(targetPlayerName)
 	sendCommand("jail", targetPlayer)
 end
 
---=====================================================================
--- Manual player spam (mobile panel)
---=====================================================================
--- First click sends tiny, rocket and inverse. If all three are cooling
--- down (for example after spamming another player), fall back to every
--- available punishment command instead.
 local SPAM_PRIMARY = {"tiny", "rocket", "inverse"}
 local SPAM_ALL = {"tiny", "rocket", "inverse", "balloon", "ragdoll", "jail", "morph", "jumpscare", "kick"}
 
--- Local short cooldown so rapid taps on different players still skip the
--- commands we just sent, even if the admin panel timers lag behind.
 local spamLocalCooldowns = {}
 local SPAM_LOCAL_COOLDOWN = 1.5
 
@@ -622,9 +1319,6 @@ local function spamPlayer(player)
 	end
 end
 
---=====================================================================
--- Kick on steal (self)
---=====================================================================
 local function startKickOnSteal()
 	task.spawn(function()
 		local playerGui = LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
@@ -653,9 +1347,6 @@ local function startKickOnSteal()
 	end)
 end
 
---=====================================================================
--- Quick action: AP closest
---=====================================================================
 local function getPlayersByDistance()
 	local character = LocalPlayer.Character
 	local hrp = character and character:FindFirstChild("HumanoidRootPart")
@@ -666,17 +1357,15 @@ local function getPlayersByDistance()
 	for _, player in ipairs(Players:GetPlayers()) do
 		if player ~= LocalPlayer then
 			local otherCharacter = player.Character
-			if otherCharacter then
-				local otherHrp = otherCharacter:FindFirstChild("HumanoidRootPart")
-				local distance = math.huge
-				if origin and otherHrp then
-					distance = (otherHrp.Position - origin).Magnitude
-				end
-				table.insert(list, {
-					player = player,
-					distance = distance,
-				})
+			local otherHrp = otherCharacter and otherCharacter:FindFirstChild("HumanoidRootPart")
+			local distance = math.huge
+			if origin and otherHrp then
+				distance = (otherHrp.Position - origin).Magnitude
 			end
+			table.insert(list, {
+				player = player,
+				distance = distance,
+			})
 		end
 	end
 
@@ -701,9 +1390,6 @@ local function apClosest()
 	end
 end
 
---=====================================================================
--- ESP: players (highlights + info tags)
---=====================================================================
 local ESP_FOLDER_NAME = "RezDefenderESP"
 local PLAYER_ESP_COLOR = Color3.fromRGB(255, 45, 45)
 local CLONE_ESP_COLOR = Color3.fromRGB(95, 145, 255)
@@ -731,8 +1417,6 @@ local ADMIN_ATTRS = {
 	"moderator", "Owner", "owner", "AdminLevel", "PermissionLevel",
 }
 
--- Best-effort admin detection. Other players' PlayerGui isn't replicated, so
--- check attributes, child tags, team, chat tags, and character tags instead.
 local function hasAdminPanel(player)
 	if not player then return false end
 
@@ -770,7 +1454,6 @@ local function hasAdminPanel(player)
 		end
 	end
 
-	-- Generic scan: many admin systems expose attributes like AdminLevel or HasAdminPanel.
 	local okAttrs, attrs = pcall(function()
 		return player:GetAttributes()
 	end)
@@ -886,7 +1569,6 @@ local function clearESP(category)
 	end
 end
 
--- Red text with a black outline on a black tag above the head.
 local function ensureESPLabel(model)
 	local record = espHighlights[model]
 	if not record then return nil end
@@ -954,8 +1636,6 @@ local function updateESPInfo(model)
 	end
 end
 
--- Games hide "invisible" players by setting body parts transparent. Force them
--- visible while ESP is on (and restore the originals when ESP is turned off).
 local function revealInvisible(model, record)
 	if not record then return end
 	record.originalTransparency = record.originalTransparency or {}
@@ -1028,13 +1708,9 @@ local function espLoop()
 	end
 end
 
---=====================================================================
--- Base Defender: detects who is stealing from you
---=====================================================================
 local function startBaseDefender()
 	local myPlot = nil
 
-	-- Keep looking for the plot in the background so joining doesn't block us
 	task.spawn(function()
 		while screenGui and screenGui.Parent do
 			if not myPlot or not myPlot.Parent then
@@ -1044,13 +1720,17 @@ local function startBaseDefender()
 		end
 	end)
 
-	-- Resolve the notification remote used to detect stealing
 	if not notificationRemote then
 		for _ = 1, 20 do
-			local packages = ReplicatedStorage:FindFirstChild("Packages")
-			local net = packages and packages:FindFirstChild("Net")
+			local net = getAdminNet()
 			if net then
 				local obj = net:FindFirstChild("RE/NotificationService/Notify")
+				if not (obj and obj:IsA("RemoteEvent")) then
+					local okHash, hashedName = pcall(hashRemoteName, "NotificationService/Notify", "RE/")
+					if okHash and hashedName then
+						obj = net:FindFirstChild(hashedName)
+					end
+				end
 				if obj and obj:IsA("RemoteEvent") then
 					notificationRemote = obj
 					break
@@ -1062,8 +1742,6 @@ local function startBaseDefender()
 
 	if notificationRemote then
 		notificationRemote.OnClientEvent:Connect(function(...)
-			-- Notifications can come as one string, multiple arguments, or a
-			-- table payload. Flatten all of it to text.
 			local function flatten(value)
 				if type(value) == "string" then
 					return value
@@ -1091,7 +1769,6 @@ local function startBaseDefender()
 
 			localStealAlertAt = tick()
 
-			-- If the message names a player, remember them as the thief.
 			notifiedThiefName = nil
 			for _, player in ipairs(Players:GetPlayers()) do
 				if player ~= LocalPlayer and string.find(lower, string.lower(player.Name), 1, true) then
@@ -1105,8 +1782,6 @@ local function startBaseDefender()
 				if not myPlot or not myPlot.Parent then
 					myPlot = findMyPlot()
 				end
-				-- identifyThief only returns someone stealing from this plot,
-				-- so players robbing each other are never touched.
 				local thief = identifyThief(myPlot)
 				if thief then
 					executeDefense(thief.Name, spamKickEnabled)
@@ -1115,7 +1790,6 @@ local function startBaseDefender()
 		end)
 	end
 
-	-- Attribute watcher: only punishes players stealing from this plot
 	task.spawn(function()
 		while screenGui and screenGui.Parent do
 			task.wait(0.1)
@@ -1132,9 +1806,6 @@ local function startBaseDefender()
 	end)
 end
 
---=====================================================================
--- Anti-TP: watches for players sneaking around your items
---=====================================================================
 local function startAntiTP()
 	task.spawn(function()
 		local myPlot = nil
@@ -1206,19 +1877,15 @@ local function startAntiTP()
 	end)
 end
 
---=====================================================================
--- GUI
---=====================================================================
 screenGui = Instance.new("ScreenGui")
 screenGui.Name = "RezDefender"
 screenGui.ResetOnSpawn = false
 screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
--- Main panel
 local controlPanel = Instance.new("Frame")
 controlPanel.Name = "ControlPanel"
-controlPanel.Size = UDim2.new(0, 246, 0, 314)
+controlPanel.Size = UDim2.new(0, 246, 0, 324)
 controlPanel.Position = UDim2.new(1, -260, 0, 12)
 controlPanel.BackgroundColor3 = Color3.fromRGB(15, 20, 28)
 controlPanel.BackgroundTransparency = 0.005
@@ -1239,12 +1906,13 @@ TweenService:Create(panelStroke, TweenInfo.new(2, Enum.EasingStyle.Sine, Enum.Ea
 	Thickness = 2.5,
 }):Play()
 
--- Title bar
+local TITLE_BAR_HEIGHT = 44
 local titleBar = Instance.new("Frame")
 titleBar.Name = "TitleBar"
-titleBar.Size = UDim2.new(1, 0, 0, 35)
+titleBar.Size = UDim2.new(1, 0, 0, TITLE_BAR_HEIGHT)
 titleBar.BackgroundColor3 = Color3.fromRGB(25, 35, 48)
 titleBar.BorderSizePixel = 0
+titleBar.Active = true
 titleBar.Parent = controlPanel
 Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 12)
 
@@ -1256,15 +1924,44 @@ titleBarGradient.Color = ColorSequence.new({
 titleBarGradient.Rotation = 45
 titleBarGradient.Parent = titleBar
 
+local dragHandle = Instance.new("Frame")
+dragHandle.Name = "DragHandle"
+dragHandle.Size = UDim2.new(1, -90, 1, 0)
+dragHandle.Position = UDim2.new(0, 0, 0, 0)
+dragHandle.BackgroundTransparency = 1
+dragHandle.BorderSizePixel = 0
+dragHandle.Active = true
+dragHandle.ZIndex = 2
+dragHandle.Parent = titleBar
+
+local dragHint = Instance.new("TextLabel")
+dragHint.Name = "DragHint"
+dragHint.AnchorPoint = Vector2.new(1, 0.5)
+dragHint.Position = UDim2.new(1, -6, 0.5, 0)
+dragHint.Size = UDim2.new(0, 24, 1, 0)
+dragHint.BackgroundTransparency = 1
+dragHint.Text = "≡"
+dragHint.TextColor3 = Color3.fromRGB(155, 175, 200)
+dragHint.TextSize = 20
+dragHint.Font = Enum.Font.GothamBold
+dragHint.TextXAlignment = Enum.TextXAlignment.Center
+dragHint.TextYAlignment = Enum.TextYAlignment.Center
+dragHint.Active = false
+dragHint.ZIndex = 3
+dragHint.Parent = dragHandle
+
 local panelTitle = Instance.new("TextLabel")
-panelTitle.Size = UDim2.new(1, -65, 0, 35)
+panelTitle.Size = UDim2.new(0, 112, 1, 0)
 panelTitle.Position = UDim2.new(0, 12, 0, 0)
 panelTitle.BackgroundTransparency = 1
 panelTitle.Text = "REZ'S DEFENDER"
 panelTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
-panelTitle.TextSize = 14
+panelTitle.TextSize = 13
 panelTitle.Font = Enum.Font.GothamBold
 panelTitle.TextXAlignment = Enum.TextXAlignment.Left
+panelTitle.TextYAlignment = Enum.TextYAlignment.Center
+panelTitle.Active = false
+panelTitle.ZIndex = 3
 panelTitle.Parent = titleBar
 
 local textGradient = Instance.new("UIGradient")
@@ -1290,29 +1987,29 @@ task.spawn(function()
 	end
 end)
 
--- Minimize button
 local minimizeButton = Instance.new("TextButton")
-minimizeButton.Size = UDim2.new(0, 24, 0, 24)
-minimizeButton.Position = UDim2.new(1, -54, 0, 5.5)
+minimizeButton.Size = UDim2.new(0, 36, 0, 36)
+minimizeButton.Position = UDim2.new(1, -84, 0, 4)
 minimizeButton.BackgroundColor3 = Color3.fromRGB(80, 120, 180)
 minimizeButton.Text = "─"
 minimizeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-minimizeButton.TextSize = 14
+minimizeButton.TextSize = 18
 minimizeButton.Font = Enum.Font.GothamBold
+minimizeButton.ZIndex = 5
 minimizeButton.Parent = titleBar
-Instance.new("UICorner", minimizeButton).CornerRadius = UDim.new(0, 6)
+Instance.new("UICorner", minimizeButton).CornerRadius = UDim.new(0, 8)
 
--- Close button (hides panel, shows tray button)
 local closeButton = Instance.new("TextButton")
-closeButton.Size = UDim2.new(0, 24, 0, 24)
-closeButton.Position = UDim2.new(1, -26, 0, 5.5)
+closeButton.Size = UDim2.new(0, 36, 0, 36)
+closeButton.Position = UDim2.new(1, -42, 0, 4)
 closeButton.BackgroundColor3 = Color3.fromRGB(200, 70, 85)
 closeButton.Text = "×"
 closeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-closeButton.TextSize = 18
+closeButton.TextSize = 22
 closeButton.Font = Enum.Font.GothamBold
+closeButton.ZIndex = 5
 closeButton.Parent = titleBar
-Instance.new("UICorner", closeButton).CornerRadius = UDim.new(0, 6)
+Instance.new("UICorner", closeButton).CornerRadius = UDim.new(0, 8)
 
 minimizeButton.MouseEnter:Connect(function()
 	TweenService:Create(minimizeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(100, 140, 200)}):Play()
@@ -1327,15 +2024,13 @@ closeButton.MouseLeave:Connect(function()
 	TweenService:Create(closeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(200, 70, 85)}):Play()
 end)
 
--- Content
 local contentContainer = Instance.new("Frame")
 contentContainer.Name = "ContentContainer"
-contentContainer.Size = UDim2.new(1, -16, 1, -43)
-contentContainer.Position = UDim2.new(0, 8, 0, 39)
+contentContainer.Size = UDim2.new(1, -16, 1, -52)
+contentContainer.Position = UDim2.new(0, 8, 0, 48)
 contentContainer.BackgroundTransparency = 1
 contentContainer.Parent = controlPanel
 
--- Floating quick actions (separate from the panel, draggable, saved positions)
 local QUICK_BUTTON_WIDTH = 100
 local QUICK_BUTTON_HEIGHT = 44
 local quickButtons = {}
@@ -1410,9 +2105,10 @@ local function makeQuickButtonDraggable(button, key, onTap)
 	local pressInput = nil
 	local pressStart = nil
 	local pressPos = nil
-	local moved = false
+	local dragging = false
 	local lastTapAt = 0
 	local lastDragAt = 0
+	local suppressTapUntil = 0
 	local TAP_MOVE_LIMIT = 14
 
 	local function isPress(input)
@@ -1420,15 +2116,39 @@ local function makeQuickButtonDraggable(button, key, onTap)
 			or input.UserInputType == Enum.UserInputType.Touch
 	end
 
-	-- Debounced so the UIS path and the GuiButton path can't double-fire.
-	local function tap()
+	local function clearPress()
 		pressInput = nil
 		pressStart = nil
 		pressPos = nil
-		if tick() - lastDragAt < 0.25 then return end
+		dragging = false
+	end
+
+	local function finishDrag()
+		lastDragAt = tick()
+		suppressTapUntil = tick() + 0.5
+		clampQuickButton(button)
+		quickButtonPositions[key] = captureQuickPosition(button)
+		saveConfig()
+	end
+
+	local function fireTap()
+		if dragging then return end
+		if tick() < suppressTapUntil then return end
+		if tick() - lastDragAt < 0.5 then return end
 		if tick() - lastTapAt < 0.2 then return end
+
 		lastTapAt = tick()
+		clearPress()
 		onTap()
+	end
+
+	local function guiTap()
+		if pressInput and dragging then
+			clearPress()
+			finishDrag()
+			return
+		end
+		fireTap()
 	end
 
 	button.InputBegan:Connect(function(input)
@@ -1437,7 +2157,7 @@ local function makeQuickButtonDraggable(button, key, onTap)
 		pressInput = input
 		pressStart = input.Position
 		pressPos = button.Position
-		moved = false
+		dragging = false
 	end)
 
 	UserInputService.InputChanged:Connect(function(input)
@@ -1445,15 +2165,20 @@ local function makeQuickButtonDraggable(button, key, onTap)
 
 		local isMouseMove = pressInput.UserInputType == Enum.UserInputType.MouseButton1
 			and input.UserInputType == Enum.UserInputType.MouseMovement
-		local isSameTouch = input == pressInput and input.UserInputType == Enum.UserInputType.Touch
-		if not (isMouseMove or isSameTouch) then return end
+		local isTouchMove = pressInput.UserInputType == Enum.UserInputType.Touch
+			and input.UserInputType == Enum.UserInputType.Touch
+		if not (isMouseMove or isTouchMove) then return end
 
 		local delta = input.Position - pressStart
-		-- Mobile fingers jitter; a bigger threshold keeps taps from being
-		-- treated as drags on Delta/Android.
-		if math.abs(delta.X) > TAP_MOVE_LIMIT or math.abs(delta.Y) > TAP_MOVE_LIMIT then
-			moved = true
+		if not dragging then
+			if math.abs(delta.X) <= TAP_MOVE_LIMIT and math.abs(delta.Y) <= TAP_MOVE_LIMIT then
+				return
+			end
+			dragging = true
+			lastDragAt = tick()
+			suppressTapUntil = tick() + 0.5
 		end
+
 		button.Position = UDim2.new(
 			pressPos.X.Scale,
 			pressPos.X.Offset + delta.X,
@@ -1467,28 +2192,156 @@ local function makeQuickButtonDraggable(button, key, onTap)
 
 		local endedMouse = pressInput.UserInputType == Enum.UserInputType.MouseButton1
 			and input.UserInputType == Enum.UserInputType.MouseButton1
-		local endedTouch = input == pressInput and input.UserInputType == Enum.UserInputType.Touch
+		local endedTouch = pressInput.UserInputType == Enum.UserInputType.Touch
+			and input.UserInputType == Enum.UserInputType.Touch
 		if not (endedMouse or endedTouch) then return end
 
-		pressInput = nil
-		pressStart = nil
-		pressPos = nil
+		local wasDragging = dragging
+		clearPress()
 
-		if moved then
-			lastDragAt = tick()
-			moved = false
-			clampQuickButton(button)
-			quickButtonPositions[key] = captureQuickPosition(button)
-			saveConfig()
+		if wasDragging then
+			finishDrag()
 		else
-			tap()
+			fireTap()
 		end
 	end)
 
-	-- Some mobile executors swallow the UIS touch end on GuiButtons. These
-	-- fire on tap and are debounced with the path above.
-	button.Activated:Connect(tap)
-	button.MouseButton1Click:Connect(tap)
+	button.Activated:Connect(guiTap)
+	button.MouseButton1Click:Connect(guiTap)
+end
+
+local quickClone = { buttonRef = nil, busy = false, feedbackToken = 0 }
+
+function quickClone.setButtonText(text, duration)
+	if not quickClone.buttonRef or not quickClone.buttonRef.Parent then return end
+	quickClone.feedbackToken = quickClone.feedbackToken + 1
+	local token = quickClone.feedbackToken
+	quickClone.buttonRef.Text = text
+	if duration then
+		task.delay(duration, function()
+			if token == quickClone.feedbackToken and quickClone.buttonRef and quickClone.buttonRef.Parent then
+				quickClone.buttonRef.Text = "CLONE"
+			end
+		end)
+	end
+end
+
+function quickClone.fireTeleportButton(button)
+	if not button then return false end
+	local signals = {}
+	for _, name in ipairs({"MouseButton1Click", "MouseButton1Up", "Activated"}) do
+		local ok, signal = pcall(function() return button[name] end)
+		if ok and signal ~= nil then
+			signals[#signals + 1] = signal
+		end
+	end
+	if #signals == 0 then return false end
+
+	local firedViaSignal = false
+	local firesignalFn = adminPanelGui.getFiresignalFn()
+	if firesignalFn then
+		for _, signal in ipairs(signals) do
+			if pcall(firesignalFn, signal) then
+				firedViaSignal = true
+			end
+		end
+	end
+	if firedViaSignal then return true end
+
+	local firedViaConnection = false
+	for _, signal in ipairs(signals) do
+		local connections = adminPanelGui.getSignalConnections(signal)
+		if connections then
+			for _, connection in ipairs(connections) do
+				if adminPanelGui.fireConnection(connection) then
+					firedViaConnection = true
+				end
+			end
+		end
+	end
+	return firedViaConnection
+end
+
+function quickClone.run()
+	if quickClone.busy then return end
+
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		quickClone.setButtonText("NO CHAR", 1.2)
+		return
+	end
+
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	local cloner = character:FindFirstChild("Quantum Cloner")
+		or (backpack and backpack:FindFirstChild("Quantum Cloner"))
+	if not cloner then
+		local containers = {}
+		if backpack then table.insert(containers, backpack) end
+		if character then table.insert(containers, character) end
+		for _, container in ipairs(containers) do
+			for _, item in ipairs(container:GetChildren()) do
+				if item:IsA("Tool") and string.find(string.lower(item.Name), "cloner", 1, true) then
+					cloner = item
+					break
+				end
+			end
+			if cloner then break end
+		end
+	end
+	if not cloner then
+		quickClone.setButtonText("NO TOOL", 1.2)
+		return
+	end
+
+	quickClone.busy = true
+	quickClone.setButtonText("...", nil)
+
+	task.spawn(function()
+		local ok, result = pcall(function()
+			if cloner.Parent ~= character then
+				pcall(function() humanoid:EquipTool(cloner) end)
+				task.wait()
+			end
+
+			local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+
+			local function findTeleportButton()
+				local toolsFrames = playerGui and playerGui:FindFirstChild("ToolsFrames")
+				local quantumCloner = toolsFrames and toolsFrames:FindFirstChild("QuantumCloner")
+				return quantumCloner and quantumCloner:FindFirstChild("TeleportToClone")
+			end
+
+			local activated = false
+			local function activateCloner()
+				if activated then return end
+				activated = true
+				pcall(function() cloner:Activate() end)
+			end
+
+			local teleportButton = findTeleportButton()
+			if teleportButton then activateCloner() end
+			for _ = 1, 10 do
+				if teleportButton then break end
+				activateCloner()
+				task.wait(0.05)
+				teleportButton = findTeleportButton()
+			end
+			if not teleportButton then return false end
+
+			activateCloner()
+			task.wait(0.05)
+			pcall(function() teleportButton.Visible = true end)
+			return quickClone.fireTeleportButton(teleportButton)
+		end)
+
+		quickClone.busy = false
+		if ok and result then
+			quickClone.setButtonText("CLONED", 1.2)
+		else
+			quickClone.setButtonText("NO UI", 1.2)
+		end
+	end)
 end
 
 local leaveButton = createQuickButton(
@@ -1503,6 +2356,12 @@ local apButton = createQuickButton(
 	"ApClosest",
 	{ x = 0.02, y = 0.58 }
 )
+quickClone.buttonRef = createQuickButton(
+	"CLONE",
+	Color3.fromRGB(55, 145, 220),
+	"QuickClone",
+	{ x = 0.02, y = 0.74 }
+)
 
 makeQuickButtonDraggable(leaveButton, "Leave", function()
 	LocalPlayer:Kick("rezhub kicked you")
@@ -1512,7 +2371,6 @@ local apBusy = false
 local apLastRunAt = 0
 makeQuickButtonDraggable(apButton, "ApClosest", function()
 	if apBusy then return end
-	-- Guards against a duplicate tap event starting a second cycle.
 	if tick() - apLastRunAt < 1 then return end
 	apLastRunAt = tick()
 	apBusy = true
@@ -1525,6 +2383,10 @@ makeQuickButtonDraggable(apButton, "ApClosest", function()
 	end)
 end)
 
+makeQuickButtonDraggable(quickClone.buttonRef, "QuickClone", function()
+	quickClone.run()
+end)
+
 local toggleScroll = Instance.new("ScrollingFrame")
 toggleScroll.Name = "Toggles"
 toggleScroll.Size = UDim2.new(1, 0, 1, 0)
@@ -1533,10 +2395,9 @@ toggleScroll.BorderSizePixel = 0
 toggleScroll.ScrollBarThickness = 4
 toggleScroll.ScrollBarImageColor3 = Color3.fromRGB(80, 120, 180)
 toggleScroll.ScrollingDirection = Enum.ScrollingDirection.Y
-toggleScroll.CanvasSize = UDim2.new(0, 0, 0, 466)
+toggleScroll.CanvasSize = UDim2.new(0, 0, 0, 524)
 toggleScroll.Parent = contentContainer
 
--- Toggle builder
 local TOGGLES = {}
 
 local function createToggleButton(text, yPos, enabled, onColor, key)
@@ -1636,6 +2497,118 @@ local function applyToggleVisual(rec, on)
 	})
 end
 
+local aimbot = {
+	items = {},
+	heartConn = nil,
+	renderConn = nil,
+	mouse = nil,
+	target = nil,
+	lastScan = 0,
+}
+for _, toolName in ipairs({
+	"Blackhole Bomb", "BlowDryer", "Candy Launcher", "Candycane Bow", "Christmas Launcher",
+	"Freeze Ray", "Gravity Gun", "Hunter Crossbow", "Jelly Gun", "Laser Cape", "Lava Blaster",
+	"Paintball Gun", "Pumpkin Launcher", "Radioactive Airstrike", "Sabuk Bepak", "Sandal Jepit",
+	"Slingshot", "Snowball", "Snowball Cannon", "Summer Soaker", "Super-GLS33", "Taser Gun",
+	"Tripple Plungers", "Web Slinger", "Wormhole Tunneler", "Zombie Blaster",
+}) do
+	aimbot.items[toolName] = true
+end
+
+function aimbot.getPlayerMouse()
+	if aimbot.mouse then return aimbot.mouse end
+	local packages = ReplicatedStorage:FindFirstChild("Packages")
+	local module = packages and packages:FindFirstChild("PlayerMouse")
+	if not module then
+		module = ReplicatedStorage:FindFirstChild("PlayerMouse")
+	end
+	if not module then return nil end
+	local ok, mouse = pcall(require, module)
+	if ok and mouse then
+		aimbot.mouse = mouse
+		return mouse
+	end
+	return nil
+end
+
+function aimbot.step()
+	local mouse = aimbot.getPlayerMouse()
+	if not (aimbotEnabled and mouse) then
+		aimbot.target = nil
+		return
+	end
+
+	local character = LocalPlayer.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	local tool = character and character:FindFirstChildOfClass("Tool")
+	if not (hrp and tool and aimbot.items[tool.Name]) then
+		aimbot.target = nil
+		return
+	end
+
+	local now = os.clock()
+	if not aimbot.target or not aimbot.target.Parent or now - aimbot.lastScan >= 0.05 then
+		aimbot.lastScan = now
+		local best, bestDist = nil, math.huge
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player ~= LocalPlayer and player.Character then
+				local root = player.Character:FindFirstChild("HumanoidRootPart")
+				local humanoid = player.Character:FindFirstChildOfClass("Humanoid")
+				if root and humanoid and humanoid.Health > 0 then
+					local dist = (root.Position - hrp.Position).Magnitude
+					if dist < bestDist then
+						best = root
+						bestDist = dist
+					end
+				end
+			end
+		end
+		aimbot.target = best
+	end
+
+	if aimbot.target then
+		pcall(function()
+			mouse.Hit = CFrame.new(aimbot.target.Position)
+			mouse.Target = aimbot.target
+		end)
+	end
+end
+
+function aimbot.reapply()
+	if not aimbotEnabled then return end
+	local target = aimbot.target
+	local mouse = aimbot.getPlayerMouse()
+	if target and target.Parent and mouse then
+		pcall(function()
+			mouse.Hit = CFrame.new(target.Position)
+			mouse.Target = target
+		end)
+	end
+end
+
+function aimbot.set(on)
+	aimbotEnabled = on == true
+	aimbot.target = nil
+	aimbot.lastScan = 0
+	if aimbot.heartConn then
+		pcall(function() aimbot.heartConn:Disconnect() end)
+		aimbot.heartConn = nil
+	end
+	if aimbot.renderConn then
+		pcall(function() aimbot.renderConn:Disconnect() end)
+		aimbot.renderConn = nil
+	end
+	if not aimbotEnabled then return end
+
+	aimbot.heartConn = RunService.Heartbeat:Connect(aimbot.step)
+	local okPre, preRender = pcall(function()
+		return RunService.PreRender or RunService.RenderStepped
+	end)
+	if okPre and preRender then
+		aimbot.renderConn = preRender:Connect(aimbot.reapply)
+	end
+end
+
 local function setToggle(key, on)
 	if key == "spamKick" then
 		spamKickEnabled = on
@@ -1670,6 +2643,9 @@ local function setToggle(key, on)
 		if not on then
 			clearESP("Clone")
 		end
+	elseif key == "aimbot" then
+		aimbotEnabled = on
+		aimbot.set(on)
 	elseif key == "miniPanel" then
 		miniPanelEnabled = on
 		if miniPanel then
@@ -1692,6 +2668,7 @@ local kickOnStealToggle = createToggleButton("KICK ON STEAL", 232, kickOnStealEn
 local miniPanelToggle = createToggleButton("PLAYER SPAM PANEL (MOBILE)", 290, miniPanelEnabled, Color3.fromRGB(150, 110, 235), "miniPanel")
 local playerESPToggle = createToggleButton("PLAYER ESP", 348, playerESPEnabled, Color3.fromRGB(255, 90, 90), "playerESP")
 local cloneESPToggle = createToggleButton("CLONE ESP", 406, cloneESPEnabled, Color3.fromRGB(95, 145, 255), "cloneESP")
+local aimbotToggle = createToggleButton("AIMBOT (LASER CAPE / WEB SLINGER)", 464, aimbotEnabled, Color3.fromRGB(80, 205, 170), "aimbot")
 
 kickToggle.button.Activated:Connect(function()
 	setToggle("spamKick", not spamKickEnabled)
@@ -1717,17 +2694,20 @@ end)
 cloneESPToggle.button.Activated:Connect(function()
 	setToggle("cloneESP", not cloneESPEnabled)
 end)
+aimbotToggle.button.Activated:Connect(function()
+	setToggle("aimbot", not aimbotEnabled)
+end)
 
--- Enforce exclusivity if the saved config had both on
 if spamKickEnabled and spamNoKickEnabled then
 	spamNoKickEnabled = false
 	applyToggleVisual(TOGGLES.spamNoKick, false)
 	saveConfig()
 end
 
---=====================================================================
--- Player spam mini panel (below the main panel, sized for mobile)
---=====================================================================
+if aimbotEnabled then
+	aimbot.set(true)
+end
+
 miniPanel = Instance.new("Frame")
 miniPanel.Name = "PlayerSpamPanel"
 miniPanel.Size = UDim2.new(1, 0, 0, 210)
@@ -1875,14 +2855,13 @@ Players.PlayerRemoving:Connect(function()
 	task.defer(refreshMiniPanel)
 end)
 
--- Minimize
 local isMinimized = false
 local expandedSize = controlPanel.Size
 minimizeButton.Activated:Connect(function()
 	isMinimized = not isMinimized
 	local ti = TweenInfo.new(0.3, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
 	if isMinimized then
-		TweenService:Create(controlPanel, ti, {Size = UDim2.new(0, 246, 0, 35)}):Play()
+		TweenService:Create(controlPanel, ti, {Size = UDim2.new(0, 246, 0, TITLE_BAR_HEIGHT)}):Play()
 		minimizeButton.Text = "□"
 		contentContainer.Visible = false
 	else
@@ -1893,7 +2872,6 @@ minimizeButton.Activated:Connect(function()
 	task.delay(0.32, clampPanel)
 end)
 
--- Tray button (so mobile users can reopen the panel)
 local trayButton = Instance.new("TextButton")
 trayButton.Name = "RezDefenderTray"
 trayButton.AnchorPoint = Vector2.new(1, 0.5)
@@ -1924,7 +2902,6 @@ trayButton.Activated:Connect(function()
 	controlPanel.Visible = true
 end)
 
--- Mobile / responsive scaling + clamping
 local uiScale = Instance.new("UIScale")
 uiScale.Parent = controlPanel
 
@@ -1969,7 +2946,6 @@ if workspace.CurrentCamera then
 	end)
 end
 
--- Dragging (mouse + touch)
 local dragging = false
 local dragInput = nil
 local dragStart = nil
@@ -1986,24 +2962,31 @@ local function updateDrag(input)
 	)
 end
 
-titleBar.InputBegan:Connect(function(input)
+local function beginPanelDrag(input)
 	if dragging then return end
-	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = true
-		dragInput = input
-		dragStart = input.Position
-		startPos = controlPanel.Position
+	local inputType = input.UserInputType
+	if inputType ~= Enum.UserInputType.MouseButton1 and inputType ~= Enum.UserInputType.Touch then
+		return
 	end
-end)
+	dragging = true
+	dragInput = input
+	dragStart = input.Position
+	startPos = controlPanel.Position
+end
+
+for _, handle in ipairs({dragHandle, panelTitle, dragHint}) do
+	handle.InputBegan:Connect(beginPanelDrag)
+end
 
 UserInputService.InputChanged:Connect(function(input)
 	if not dragging or not dragInput then return end
 
 	local isMouseMove = dragInput.UserInputType == Enum.UserInputType.MouseButton1
 		and input.UserInputType == Enum.UserInputType.MouseMovement
-	local isSameTouch = input == dragInput and input.UserInputType == Enum.UserInputType.Touch
+	local isTouchMove = dragInput.UserInputType == Enum.UserInputType.Touch
+		and input.UserInputType == Enum.UserInputType.Touch
 
-	if isMouseMove or isSameTouch then
+	if isMouseMove or isTouchMove then
 		updateDrag(input)
 	end
 end)
@@ -2013,7 +2996,8 @@ UserInputService.InputEnded:Connect(function(input)
 
 	local endedMouse = dragInput.UserInputType == Enum.UserInputType.MouseButton1
 		and input.UserInputType == Enum.UserInputType.MouseButton1
-	local endedTouch = input == dragInput and input.UserInputType == Enum.UserInputType.Touch
+	local endedTouch = dragInput.UserInputType == Enum.UserInputType.Touch
+		and input.UserInputType == Enum.UserInputType.Touch
 
 	if endedMouse or endedTouch then
 		dragging = false
@@ -2024,10 +3008,6 @@ UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
---=====================================================================
--- Start
---=====================================================================
--- Infinite jump (Aurora logic: one impulse per jump request, sustained while held)
 local infJumpPending = false
 
 UserInputService.JumpRequest:Connect(function()
@@ -2050,7 +3030,6 @@ RunService.Heartbeat:Connect(function()
 		return
 	end
 
-	-- Don't fly while typing in a text box
 	if UserInputService:GetFocusedTextBox() ~= nil then
 		infJumpPending = false
 		return
