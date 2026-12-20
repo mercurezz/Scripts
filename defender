@@ -1,13 +1,20 @@
+--=====================================================================
+-- Rez's Defender
+-- Detects who is stealing from your base and punishes them.
+--=====================================================================
+
 if not game:IsLoaded() then
 	game.Loaded:Wait()
 end
 
+-- // Services //
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
 
 local LocalPlayer = Players.LocalPlayer
 while not LocalPlayer do
@@ -17,10 +24,17 @@ end
 
 local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 
+-- Forward declarations (created in the GUI section)
 local screenGui
-local miniPanel
 local clampPanel
 
+--=====================================================================
+-- Command sending (AdminPanel GUI button clicks like LaFairs, with the
+-- direct admin RemoteFunction kept as a fallback)
+--=====================================================================
+-- UUID/key stays fixed. The game stores admin remotes under hashed names in
+-- Packages.Net (RF/<hash>), so resolve the known admin remote ids first and
+-- keep the old slot lookup as a fallback.
 local ADMIN_UUID = "31e22262-a1a7-4f5f-b66c-551d0b72bbc5"
 local ADMIN_REMOTE_CANDIDATES = {
 	{ remote = "1558a067-b6e6-434b-9d08-15c86e074019", key = "31e22262-a1a7-4f5f-b66c-551d0b72bbc5" },
@@ -28,6 +42,7 @@ local ADMIN_REMOTE_CANDIDATES = {
 	{ remote = "a434c202-a33e-49b9-80a0-4957c24b60b8", key = "fcec6acb-8d1e-4fa1-8d84-fbe0f52f5f0c" },
 }
 
+-- SHA-256 used by the game's Net module to hash remote names.
 local shaConstants = {
 	1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
 	3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
@@ -148,6 +163,9 @@ local AUTH_ANCHOR_NAME = "RF/a0e78691-cb9b-4efc-ac08-9c06fea70059"
 local ADMIN_KEY_FALLBACK = "fcec6acb-8d1e-4fa1-8d84-fbe0f52f5f0c"
 local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
 
+-- Extra hash variants used by the game's Net wrapper across updates. The
+-- current build uses variant 1 (encode(name) .. salt .. jobId), but trying
+-- the other known orders keeps this working if the build changes.
 local hashVariants = {
 	function(encoded, raw) return sha256Hex(encoded .. hashSalt) end,
 	function(encoded, raw) return sha256Hex(encoded .. "36bc48de-ccc6-4666-af4b-7d3bd46d6aa7") end,
@@ -220,6 +238,9 @@ local function getExecutorFn(name)
 	return nil
 end
 
+--=====================================================================
+-- AdminPanel GUI button clicking (ported from LaFairs/FunHub style)
+--=====================================================================
 local adminPanelGui = {}
 
 function adminPanelGui.getRefs()
@@ -293,6 +314,9 @@ function adminPanelGui.pressButton(button)
 	end
 	if #signals == 0 then return false end
 
+	-- First use getconnections so we know real handlers were fired. Fire all
+	-- connections on both click signals: a real tap fires both, and one may
+	-- be cosmetic while the other runs the command.
 	local inspected = 0
 	local hadConnections = false
 	local fired = false
@@ -312,6 +336,8 @@ function adminPanelGui.pressButton(button)
 	end
 	if fired then return true end
 
+	-- Executor firesignal fallback (used when getconnections is absent, or
+	-- when handlers existed but could not be fired through their wrappers).
 	local firesignalFn = adminPanelGui.getFiresignalFn()
 	if firesignalFn and (inspected == 0 or hadConnections) then
 		for _, signal in ipairs(signals) do
@@ -506,6 +532,8 @@ function adminPanelGui.sendCommand(command, targetPlayer)
 	return fired
 end
 
+-- Known Net layout: the admin RemoteFunction sits immediately after this
+-- fixed anchor in Packages.Net. This does not depend on hashes or slots.
 local function resolveAnchoredAdminRemote(net)
 	local children = net:GetChildren()
 	for index, child in ipairs(children) do
@@ -546,6 +574,8 @@ local function resolveHashedAdminRemote(net)
 	return nil
 end
 
+-- Recursively look for a Net RemoteFunction inside a function's upvalues
+-- while collecting UUID strings that can be used as the command key.
 local function scanValueForRemote(root, net, maxDepth, budget)
 	local seen = {}
 	local function walk(value, depth)
@@ -676,6 +706,8 @@ local function resolveIntrospectedAdminRemote(net)
 	local results = {}
 	local budget = { nodes = 4000, uuids = {} }
 
+	-- 1) The controller that invokes the admin remote usually holds it in an
+	-- upvalue and the command key as a UUID constant.
 	local controllers = ReplicatedStorage:FindFirstChild("Controllers")
 	local adminController = controllers and controllers:FindFirstChild("AdminPanelController")
 	if adminController then
@@ -685,6 +717,8 @@ local function resolveIntrospectedAdminRemote(net)
 		end
 	end
 
+	-- 2) Fall back to scanning loaded functions for one that references the
+	-- admin key/remote UUID and InvokeServer.
 	if #results == 0 then
 		local getgcFn = getExecutorFn("getgc")
 		if getgcFn then
@@ -743,6 +777,8 @@ local function resolveAdminRemote()
 		end
 	end
 
+	-- Introspection is heavier (requires/gets gc); don't run it more than
+	-- once every few seconds when resolution keeps failing.
 	if lastIntrospectAt == 0 or tick() - lastIntrospectAt >= 5 then
 		lastIntrospectAt = tick()
 		local ok, remote, key = pcall(resolveIntrospectedAdminRemote, net)
@@ -753,6 +789,7 @@ local function resolveAdminRemote()
 		end
 	end
 
+	-- Old slot lookup: 146 if RemoteFunction, else 147 (plus nearby slots).
 	local children = net:GetChildren()
 	for _, index in ipairs({146, 147, 148}) do
 		local child = children[index]
@@ -796,18 +833,20 @@ local function sendCommand(command, targetPlayer)
 	return deliverCommand(command, targetPlayer)
 end
 
+--=====================================================================
+-- Settings + JSON config
+--=====================================================================
 local CONFIG_FOLDER = "RezDefender"
 local CONFIG_FILE = CONFIG_FOLDER .. "/settings.json"
 
-local spamKickEnabled = false
 local spamNoKickEnabled = false
-local antiTPEnabled = false
-local miniPanelEnabled = false
 local infiniteJumpEnabled = false
 local kickOnStealEnabled = false
 local playerESPEnabled = false
 local cloneESPEnabled = false
 local aimbotEnabled = false
+local autoGrabEnabled = false
+local autoStealEnabled = false
 local quickButtonPositions = {}
 
 local function loadConfig()
@@ -825,15 +864,14 @@ local function loadConfig()
 	end)
 	if not ok2 or type(data) ~= "table" then return end
 
-	if type(data.spamKickEnabled) == "boolean" then spamKickEnabled = data.spamKickEnabled end
 	if type(data.spamNoKickEnabled) == "boolean" then spamNoKickEnabled = data.spamNoKickEnabled end
-	if type(data.antiTPEnabled) == "boolean" then antiTPEnabled = data.antiTPEnabled end
-	if type(data.miniPanelEnabled) == "boolean" then miniPanelEnabled = data.miniPanelEnabled end
 	if type(data.infiniteJumpEnabled) == "boolean" then infiniteJumpEnabled = data.infiniteJumpEnabled end
 	if type(data.kickOnStealEnabled) == "boolean" then kickOnStealEnabled = data.kickOnStealEnabled end
 	if type(data.playerESPEnabled) == "boolean" then playerESPEnabled = data.playerESPEnabled end
 	if type(data.cloneESPEnabled) == "boolean" then cloneESPEnabled = data.cloneESPEnabled end
 	if type(data.aimbotEnabled) == "boolean" then aimbotEnabled = data.aimbotEnabled end
+	if type(data.autoGrabEnabled) == "boolean" then autoGrabEnabled = data.autoGrabEnabled end
+	if type(data.autoStealEnabled) == "boolean" then autoStealEnabled = data.autoStealEnabled end
 
 	if type(data.quickButtonPositions) == "table" then
 		for name, pos in pairs(data.quickButtonPositions) do
@@ -848,15 +886,14 @@ end
 local function saveConfig()
 	if not writefile then return end
 	local data = {
-		spamKickEnabled = spamKickEnabled,
 		spamNoKickEnabled = spamNoKickEnabled,
-		antiTPEnabled = antiTPEnabled,
-		miniPanelEnabled = miniPanelEnabled,
 		infiniteJumpEnabled = infiniteJumpEnabled,
 		kickOnStealEnabled = kickOnStealEnabled,
 		playerESPEnabled = playerESPEnabled,
 		cloneESPEnabled = cloneESPEnabled,
 		aimbotEnabled = aimbotEnabled,
+		autoGrabEnabled = autoGrabEnabled,
+		autoStealEnabled = autoStealEnabled,
 		quickButtonPositions = quickButtonPositions,
 	}
 	pcall(function()
@@ -869,13 +906,21 @@ end
 
 loadConfig()
 
+--=====================================================================
+-- State
+--=====================================================================
 local punishedPlayers = {}
-local antiTPCooldowns = {}
 local notificationRemote = nil
+-- When the local player gets a steal notification, we briefly treat it as
+-- proof that someone is stealing from THIS player.
 local localStealAlertAt = 0
 local notifiedThiefName = nil
-local defenseArmedAt = tick() + 5
+-- Defender reacts immediately; no arming delay.
+local defenseArmedAt = 0
 
+--=====================================================================
+-- Detection helpers
+--=====================================================================
 local function findMyPlot()
 	local plotsFolder = workspace:FindFirstChild("Plots")
 	if not plotsFolder then return nil end
@@ -944,25 +989,6 @@ local function getPlotPosition(myPlot)
 	return plotPosition
 end
 
-local function getPlayersInMyPlot(myPlot)
-	myPlot = myPlot or findMyPlot()
-	if not myPlot then return {} end
-
-	local plotPosition = getPlotPosition(myPlot)
-	if not plotPosition then return {} end
-
-	local result = {}
-	for _, player in ipairs(Players:GetPlayers()) do
-		if player ~= LocalPlayer and player.Character then
-			local hrp = player.Character:FindFirstChild("HumanoidRootPart")
-			if hrp and (hrp.Position - plotPosition).Magnitude < 120 then
-				table.insert(result, player)
-			end
-		end
-	end
-	return result
-end
-
 local function findPlayerByName(name)
 	for _, player in ipairs(Players:GetPlayers()) do
 		if player.Name == name then
@@ -972,6 +998,8 @@ local function findPlayerByName(name)
 	return nil
 end
 
+-- The game flags thieves with these attributes. Only players the game
+-- actually flags are ever punished, so nobody random gets hit.
 local STEALING_ATTRS = {"StealingPlayer", "Stealing"}
 
 local function isStealing(player)
@@ -1023,6 +1051,7 @@ local function podiumPosition(podium)
 	return ok and position or nil
 end
 
+-- Every brainrot podium in the local player's plot.
 local function getMyBrainrotPositions(myPlot)
 	local positions = {}
 	if not myPlot then return positions end
@@ -1045,6 +1074,7 @@ local function isStealState(prompt)
 	return type(state) == "string" and string.find(string.lower(state), "steal", 1, true) ~= nil
 end
 
+-- The podiums in the local player's plot the game currently marks as "Steal".
 local function getLocalStealPoints(myPlot)
 	local points = {}
 	if not myPlot then return points end
@@ -1075,10 +1105,13 @@ local function getLocalStealPoints(myPlot)
 	return points
 end
 
+-- Only returns a player who is stealing from THIS player's plot.
+-- Someone stealing from another player is not at our brainrots, so ignored.
 local function identifyThief(myPlot)
 	myPlot = myPlot or findMyPlot()
 	if not myPlot then return nil end
 
+	-- If a steal notification named a player, that is our thief.
 	if notifiedThiefName and (tick() - localStealAlertAt) <= 5 then
 		local hintedPlayer = findPlayerByName(notifiedThiefName)
 		if hintedPlayer and isStealing(hintedPlayer) then
@@ -1090,6 +1123,8 @@ local function identifyThief(myPlot)
 	local recentAlert = (tick() - localStealAlertAt) <= 5
 
 	if #stealPoints > 0 or recentAlert then
+		-- If we know the exact brainrot being stolen, only check that spot.
+		-- Otherwise check all of our brainrots.
 		local focusPoints = #stealPoints > 0 and stealPoints or getMyBrainrotPositions(myPlot)
 
 		local nearestFlagged, flaggedDistance = nil, math.huge
@@ -1116,19 +1151,25 @@ local function identifyThief(myPlot)
 			end
 		end
 
+		-- A player the game flags as stealing at one of our brainrots.
 		if nearestFlagged and flaggedDistance <= 30 then
 			return nearestFlagged
 		end
 
+		-- The game confirmed our brainrot is being stolen: use the closest
+		-- player at that exact brainrot (covers a delayed steal flag).
 		if #stealPoints > 0 and nearestPlayer and nearestDistance <= 20 then
 			return nearestPlayer
 		end
 
+		-- Notification path: closest player standing on one of our brainrots.
 		if recentAlert and nearestPlayer and nearestDistance <= 12 then
 			return nearestPlayer
 		end
 	end
 
+	-- Fallback: the game flags this player as stealing and they are physically
+	-- inside the local player's plot. Players stealing elsewhere are outside.
 	local hitbox = myPlot:FindFirstChild("StealHitbox", true)
 	local plotPosition = getPlotPosition(myPlot)
 
@@ -1159,46 +1200,8 @@ local function identifyThief(myPlot)
 	return nil
 end
 
-local function isStealingFromMyPlot(player, myPlot)
-	myPlot = myPlot or findMyPlot()
-	if not myPlot or not player then return false end
-
-	local character = player.Character
-	local hrp = character and character:FindFirstChild("HumanoidRootPart")
-	if not hrp then return false end
-
-	local stealPoints = getLocalStealPoints(myPlot)
-	local recentAlert = (tick() - localStealAlertAt) <= 5
-
-	if #stealPoints > 0 or recentAlert then
-		local focusPoints = #stealPoints > 0 and stealPoints or getMyBrainrotPositions(myPlot)
-		local limit = isStealing(player) and 30 or 15
-
-		for _, point in ipairs(focusPoints) do
-			if (hrp.Position - point).Magnitude <= limit then
-				return true
-			end
-		end
-	end
-
-	if isStealing(player) then
-		local hitbox = myPlot:FindFirstChild("StealHitbox", true)
-		if hitbox and hitbox:IsA("BasePart") then
-			local rel = hitbox.CFrame:PointToObjectSpace(hrp.Position)
-			if math.abs(rel.X) <= hitbox.Size.X * 0.5 and math.abs(rel.Z) <= hitbox.Size.Z * 0.5 then
-				return true
-			end
-		end
-
-		local plotPosition = getPlotPosition(myPlot)
-		if plotPosition and (hrp.Position - plotPosition).Magnitude <= 60 then
-			return true
-		end
-	end
-
-	return false
-end
-
+-- The game shows a visible "Timer" under each admin command while it is on
+-- cooldown. Use that to decide which punishment to send.
 local function isCommandOnCooldown(cmdName)
 	local _, panel = adminPanelGui.getRefs()
 	if not panel then return false end
@@ -1206,119 +1209,67 @@ local function isCommandOnCooldown(cmdName)
 		local content = panel:FindFirstChild("Content")
 		local scrolling = content and content:FindFirstChild("ScrollingFrame") or panel
 		local cmd = scrolling and scrolling:FindFirstChild(cmdName)
+		if not cmd then
+			cmd = panel:FindFirstChild(cmdName, true)
+		end
 		if not cmd then return false end
-		if cmd:GetAttribute("OnCooldown") == true then return true end
+		local attributed = cmd:GetAttribute("OnCooldown")
+		if attributed == true then return true end
+		if attributed == false then return false end
 		local timer = cmd:FindFirstChild("Timer")
-		return timer ~= nil and timer.Visible == true
+		if not (timer and timer.Visible) then return false end
+		local text = tostring(timer.Text or "")
+		local seconds = tonumber(text:match("^(%d+%.?%d*)s?$"))
+		return seconds ~= nil and seconds > 0
 	end)
 	return ok and onCooldown == true
 end
 
-local function executeDefense(targetPlayerName, shouldKick)
+--=====================================================================
+-- Punishment
+--=====================================================================
+local function executeDefense(targetPlayerName)
 	if tick() < defenseArmedAt then return end
 	if not targetPlayerName or targetPlayerName == LocalPlayer.Name then return end
-	if shouldKick and not spamKickEnabled then return end
-	if not shouldKick and not spamNoKickEnabled then return end
+	if not spamNoKickEnabled then return end
 	if punishedPlayers[targetPlayerName] then return end
 
 	local targetPlayer = findPlayerByName(targetPlayerName)
 	if not targetPlayer then return end
-
-	local sent = false
-	local balloonOk, balloonReply = sendCommand("balloon", targetPlayer)
-	if balloonOk and balloonReply then
-		sent = true
-	else
-		local ragdollOk, ragdollReply = sendCommand("ragdoll", targetPlayer)
-		if ragdollOk and ragdollReply then
-			sent = true
-		else
-			local tinyOk, tinyReply = sendCommand("tiny", targetPlayer)
-			if tinyOk and tinyReply then
-				sent = true
-			end
-			if not sent then
-				local inverseOk, inverseReply = sendCommand("inverse", targetPlayer)
-				if inverseOk and inverseReply then
-					sent = true
-				end
-			end
-		end
-	end
-
-	if not sent then return end
-
 	punishedPlayers[targetPlayerName] = true
-	task.delay(10, function()
-		punishedPlayers[targetPlayerName] = nil
-	end)
 
-	if shouldKick and canKick() then
-		task.wait(0.1)
-		sendCommand("kick", targetPlayer)
+	local function tryPunish(command)
+		if isCommandOnCooldown(command) then return false end
+		local ok, reply = sendCommand(command, targetPlayer)
+		return ok == true and reply ~= nil and reply ~= false
 	end
-end
 
-local function executeAntiTP(targetPlayerName)
-	if tick() < defenseArmedAt then return end
-	if not antiTPEnabled then return end
-	if antiTPCooldowns[targetPlayerName] then return end
+	-- Balloon first. Skip/fail over to ragdoll if balloon is cooling down
+	-- or the reply is falsy.
+	local sent = false
+	if tryPunish("balloon") then
+		sent = true
+	elseif tryPunish("ragdoll") then
+		sent = true
+	elseif tryPunish("tiny") then
+		sent = true
+	elseif tryPunish("inverse") then
+		sent = true
+	end
 
-	antiTPCooldowns[targetPlayerName] = true
-	task.delay(3, function()
-		antiTPCooldowns[targetPlayerName] = nil
-	end)
-
-	local targetPlayer = findPlayerByName(targetPlayerName)
-	if not targetPlayer then
-		antiTPCooldowns[targetPlayerName] = nil
+	if not sent then
+		punishedPlayers[targetPlayerName] = nil
 		return
 	end
 
-	sendCommand("balloon", targetPlayer)
-	task.wait(0.02)
-	sendCommand("jail", targetPlayer)
+	task.delay(10, function()
+		punishedPlayers[targetPlayerName] = nil
+	end)
 end
 
-local SPAM_PRIMARY = {"tiny", "rocket", "inverse"}
-local SPAM_ALL = {"tiny", "rocket", "inverse", "balloon", "ragdoll", "jail", "morph", "jumpscare", "kick"}
-
-local spamLocalCooldowns = {}
-local SPAM_LOCAL_COOLDOWN = 1.5
-
-local function spamCommandOnCooldown(cmdName)
-	local sentAt = spamLocalCooldowns[cmdName]
-	if sentAt and (tick() - sentAt) < SPAM_LOCAL_COOLDOWN then
-		return true
-	end
-	return isCommandOnCooldown(cmdName)
-end
-
-local function spamPlayer(player)
-	if not player or player == LocalPlayer then return end
-
-	local commands = {}
-	for _, cmd in ipairs(SPAM_PRIMARY) do
-		if not spamCommandOnCooldown(cmd) then
-			table.insert(commands, cmd)
-		end
-	end
-
-	if #commands == 0 then
-		for _, cmd in ipairs(SPAM_ALL) do
-			if (cmd ~= "kick" or canKick()) and not spamCommandOnCooldown(cmd) then
-				table.insert(commands, cmd)
-			end
-		end
-	end
-
-	for _, cmd in ipairs(commands) do
-		sendCommand(cmd, player)
-		spamLocalCooldowns[cmd] = tick()
-		task.wait(0.03)
-	end
-end
-
+--=====================================================================
+-- Kick on steal (self)
+--=====================================================================
 local function startKickOnSteal()
 	task.spawn(function()
 		local playerGui = LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
@@ -1347,6 +1298,9 @@ local function startKickOnSteal()
 	end)
 end
 
+--=====================================================================
+-- Quick action: AP closest
+--=====================================================================
 local function getPlayersByDistance()
 	local character = LocalPlayer.Character
 	local hrp = character and character:FindFirstChild("HumanoidRootPart")
@@ -1390,6 +1344,9 @@ local function apClosest()
 	end
 end
 
+--=====================================================================
+-- ESP: players (highlights + info tags)
+--=====================================================================
 local ESP_FOLDER_NAME = "RezDefenderESP"
 local PLAYER_ESP_COLOR = Color3.fromRGB(255, 45, 45)
 local CLONE_ESP_COLOR = Color3.fromRGB(95, 145, 255)
@@ -1417,6 +1374,8 @@ local ADMIN_ATTRS = {
 	"moderator", "Owner", "owner", "AdminLevel", "PermissionLevel",
 }
 
+-- Best-effort admin detection. Other players' PlayerGui isn't replicated, so
+-- check attributes, child tags, team, chat tags, and character tags instead.
 local function hasAdminPanel(player)
 	if not player then return false end
 
@@ -1454,6 +1413,7 @@ local function hasAdminPanel(player)
 		end
 	end
 
+	-- Generic scan: many admin systems expose attributes like AdminLevel or HasAdminPanel.
 	local okAttrs, attrs = pcall(function()
 		return player:GetAttributes()
 	end)
@@ -1569,6 +1529,7 @@ local function clearESP(category)
 	end
 end
 
+-- Red text with a black outline on a black tag above the head.
 local function ensureESPLabel(model)
 	local record = espHighlights[model]
 	if not record then return nil end
@@ -1636,6 +1597,8 @@ local function updateESPInfo(model)
 	end
 end
 
+-- Games hide "invisible" players by setting body parts transparent. Force them
+-- visible while ESP is on (and restore the originals when ESP is turned off).
 local function revealInvisible(model, record)
 	if not record then return end
 	record.originalTransparency = record.originalTransparency or {}
@@ -1708,20 +1671,65 @@ local function espLoop()
 	end
 end
 
+--=====================================================================
+-- Base Defender: detects who is stealing from you
+--=====================================================================
 local function startBaseDefender()
 	local myPlot = nil
 
+	local function refreshMyPlot()
+		if not myPlot or not myPlot.Parent then
+			myPlot = findMyPlot()
+		end
+		return myPlot
+	end
+
+	local function triggerDefense()
+		if not spamNoKickEnabled then return false end
+		if tick() < defenseArmedAt then return false end
+		local plot = refreshMyPlot()
+		if not plot then return false end
+		-- identifyThief only returns someone stealing from this plot,
+		-- so players robbing each other are never touched.
+		local thief = identifyThief(plot)
+		if not thief then return false end
+		task.spawn(executeDefense, thief.Name)
+		return true
+	end
+
+	-- Keep the plot lookup fast so defense can start immediately.
 	task.spawn(function()
 		while screenGui and screenGui.Parent do
-			if not myPlot or not myPlot.Parent then
-				myPlot = findMyPlot()
-			end
-			task.wait(1)
+			refreshMyPlot()
+			task.wait(0.1)
 		end
 	end)
 
+	-- Event-driven watcher: react as soon as a steal flag appears.
+	local watchedPlayers = {}
+	local function watchPlayer(player)
+		if not player or player == LocalPlayer or watchedPlayers[player] then return end
+		watchedPlayers[player] = true
+		for _, attr in ipairs(STEALING_ATTRS) do
+			player:GetAttributeChangedSignal(attr):Connect(triggerDefense)
+		end
+		local function watchCharacter(character)
+			if not character then return end
+			for _, attr in ipairs(STEALING_ATTRS) do
+				character:GetAttributeChangedSignal(attr):Connect(triggerDefense)
+			end
+		end
+		player.CharacterAdded:Connect(watchCharacter)
+		if player.Character then watchCharacter(player.Character) end
+	end
+	for _, player in ipairs(Players:GetPlayers()) do
+		watchPlayer(player)
+	end
+	Players.PlayerAdded:Connect(watchPlayer)
+
+	-- Resolve the notification remote used to detect stealing
 	if not notificationRemote then
-		for _ = 1, 20 do
+		for _ = 1, 100 do
 			local net = getAdminNet()
 			if net then
 				local obj = net:FindFirstChild("RE/NotificationService/Notify")
@@ -1736,12 +1744,14 @@ local function startBaseDefender()
 					break
 				end
 			end
-			task.wait(0.5)
+			task.wait(0.1)
 		end
 	end
 
 	if notificationRemote then
 		notificationRemote.OnClientEvent:Connect(function(...)
+			-- Notifications can come as one string, multiple arguments, or a
+			-- table payload. Flatten all of it to text.
 			local function flatten(value)
 				if type(value) == "string" then
 					return value
@@ -1765,10 +1775,11 @@ local function startBaseDefender()
 			if not (lower:find("steal", 1, true) or lower:find("stol", 1, true) or lower:find("robb", 1, true)) then
 				return
 			end
-			if not spamKickEnabled and not spamNoKickEnabled then return end
+			if not spamNoKickEnabled then return end
 
 			localStealAlertAt = tick()
 
+			-- If the message names a player, remember them as the thief.
 			notifiedThiefName = nil
 			for _, player in ipairs(Players:GetPlayers()) do
 				if player ~= LocalPlayer and string.find(lower, string.lower(player.Name), 1, true) then
@@ -1778,116 +1789,41 @@ local function startBaseDefender()
 			end
 
 			task.spawn(function()
-				task.wait(0.1)
-				if not myPlot or not myPlot.Parent then
-					myPlot = findMyPlot()
-				end
-				local thief = identifyThief(myPlot)
-				if thief then
-					executeDefense(thief.Name, spamKickEnabled)
+				if triggerDefense() then return end
+				for _ = 1, 8 do
+					task.wait(0.025)
+					if triggerDefense() then break end
 				end
 			end)
 		end)
 	end
 
+	-- Fast backup poll in case an attribute signal is missed.
 	task.spawn(function()
 		while screenGui and screenGui.Parent do
-			task.wait(0.1)
-			if spamKickEnabled or spamNoKickEnabled then
-				if not myPlot or not myPlot.Parent then
-					myPlot = findMyPlot()
-				end
-				local thief = identifyThief(myPlot)
-				if thief then
-					task.spawn(executeDefense, thief.Name, spamKickEnabled)
-				end
+			task.wait(0.03)
+			if spamNoKickEnabled then
+				triggerDefense()
 			end
 		end
 	end)
 end
 
-local function startAntiTP()
-	task.spawn(function()
-		local myPlot = nil
-		local myDecorations = nil
-		local myAnimals = nil
-		local detectedPlayers = {}
-
-		while task.wait(0.2) do
-			if antiTPEnabled then
-				if not myPlot or not myPlot.Parent then
-					myPlot = findMyPlot()
-					myDecorations = nil
-					myAnimals = nil
-				end
-
-				if myPlot then
-					if not myDecorations then
-						myDecorations = myPlot:FindFirstChild("Decorations")
-					end
-					if not myAnimals then
-						myAnimals = myPlot:FindFirstChild("AnimalPodiums")
-					end
-
-					for _, player in ipairs(getPlayersInMyPlot(myPlot)) do
-						local character = player.Character
-						local hrp = character and character:FindFirstChild("HumanoidRootPart")
-						if hrp and isStealingFromMyPlot(player, myPlot) then
-							local tooClose = false
-
-							if myDecorations then
-								local decorModel = myDecorations:FindFirstChild("Model")
-								if decorModel then
-									local okDecor, decorPivot = pcall(function()
-										return decorModel:GetPivot().Position
-									end)
-									if okDecor and decorPivot then
-										local dist = (hrp.Position - decorPivot).Magnitude
-										if dist < 20 then
-											tooClose = true
-										end
-									end
-								end
-							end
-
-							if myAnimals and not tooClose then
-								for _, animalPodium in ipairs(myAnimals:GetChildren()) do
-									local okAnimal, animalPivot = pcall(function()
-										return animalPodium:GetPivot().Position
-									end)
-									if okAnimal and animalPivot and (hrp.Position - animalPivot).Magnitude < 18 then
-										tooClose = true
-										break
-									end
-								end
-							end
-
-							if tooClose and not detectedPlayers[player.Name] then
-								detectedPlayers[player.Name] = true
-								task.spawn(executeAntiTP, player.Name)
-								task.delay(2, function()
-									detectedPlayers[player.Name] = nil
-								end)
-							end
-						end
-					end
-				end
-			end
-		end
-	end)
-end
-
+--=====================================================================
+-- GUI
+--=====================================================================
 screenGui = Instance.new("ScreenGui")
 screenGui.Name = "RezDefender"
 screenGui.ResetOnSpawn = false
 screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
+-- Main panel
 local controlPanel = Instance.new("Frame")
 controlPanel.Name = "ControlPanel"
 controlPanel.Size = UDim2.new(0, 246, 0, 324)
 controlPanel.Position = UDim2.new(1, -260, 0, 12)
-controlPanel.BackgroundColor3 = Color3.fromRGB(15, 20, 28)
+controlPanel.BackgroundColor3 = Color3.fromRGB(10, 9, 7)
 controlPanel.BackgroundTransparency = 0.005
 controlPanel.BorderSizePixel = 0
 controlPanel.Active = true
@@ -1895,22 +1831,45 @@ controlPanel.Parent = screenGui
 
 Instance.new("UICorner", controlPanel).CornerRadius = UDim.new(0, 12)
 
+local panelGradient = Instance.new("UIGradient")
+panelGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(24, 20, 12)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(8, 7, 5)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(18, 15, 9)),
+})
+panelGradient.Rotation = 90
+panelGradient.Parent = controlPanel
+
 local panelStroke = Instance.new("UIStroke")
-panelStroke.Color = Color3.fromRGB(255, 255, 255)
+panelStroke.Color = Color3.fromRGB(212, 175, 55)
 panelStroke.Thickness = 3.2
 panelStroke.Transparency = 0
 panelStroke.Parent = controlPanel
 
-TweenService:Create(panelStroke, TweenInfo.new(2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
-	Transparency = 0.6,
-	Thickness = 2.5,
+TweenService:Create(panelStroke, TweenInfo.new(1.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+	Color = Color3.fromRGB(255, 226, 130),
+	Transparency = 0.5,
+	Thickness = 2.4,
 }):Play()
 
+task.spawn(function()
+	while screenGui and screenGui.Parent do
+		panelGradient.Offset = Vector2.new(0, -0.6)
+		local anim = TweenService:Create(panelGradient, TweenInfo.new(4.5, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+			Offset = Vector2.new(0, 0.6),
+		})
+		anim:Play()
+		anim.Completed:Wait()
+		task.wait(0.2)
+	end
+end)
+
+-- Title bar (taller header + full-width drag handle so mobile is easier to drag)
 local TITLE_BAR_HEIGHT = 44
 local titleBar = Instance.new("Frame")
 titleBar.Name = "TitleBar"
 titleBar.Size = UDim2.new(1, 0, 0, TITLE_BAR_HEIGHT)
-titleBar.BackgroundColor3 = Color3.fromRGB(25, 35, 48)
+titleBar.BackgroundColor3 = Color3.fromRGB(16, 13, 8)
 titleBar.BorderSizePixel = 0
 titleBar.Active = true
 titleBar.Parent = controlPanel
@@ -1918,11 +1877,26 @@ Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 12)
 
 local titleBarGradient = Instance.new("UIGradient")
 titleBarGradient.Color = ColorSequence.new({
-	ColorSequenceKeypoint.new(0, Color3.fromRGB(45, 60, 85)),
-	ColorSequenceKeypoint.new(1, Color3.fromRGB(60, 75, 95)),
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(16, 13, 8)),
+	ColorSequenceKeypoint.new(0.35, Color3.fromRGB(62, 46, 15)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(138, 104, 30)),
+	ColorSequenceKeypoint.new(0.65, Color3.fromRGB(62, 46, 15)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(16, 13, 8)),
 })
-titleBarGradient.Rotation = 45
+titleBarGradient.Rotation = 0
 titleBarGradient.Parent = titleBar
+
+task.spawn(function()
+	while screenGui and screenGui.Parent do
+		titleBarGradient.Offset = Vector2.new(-1, 0)
+		local anim = TweenService:Create(titleBarGradient, TweenInfo.new(3.2, Enum.EasingStyle.Linear), {
+			Offset = Vector2.new(1, 0),
+		})
+		anim:Play()
+		anim.Completed:Wait()
+		task.wait(0.15)
+	end
+end)
 
 local dragHandle = Instance.new("Frame")
 dragHandle.Name = "DragHandle"
@@ -1941,7 +1915,7 @@ dragHint.Position = UDim2.new(1, -6, 0.5, 0)
 dragHint.Size = UDim2.new(0, 24, 1, 0)
 dragHint.BackgroundTransparency = 1
 dragHint.Text = "≡"
-dragHint.TextColor3 = Color3.fromRGB(155, 175, 200)
+dragHint.TextColor3 = Color3.fromRGB(222, 184, 85)
 dragHint.TextSize = 20
 dragHint.Font = Enum.Font.GothamBold
 dragHint.TextXAlignment = Enum.TextXAlignment.Center
@@ -1954,9 +1928,10 @@ local panelTitle = Instance.new("TextLabel")
 panelTitle.Size = UDim2.new(0, 112, 1, 0)
 panelTitle.Position = UDim2.new(0, 12, 0, 0)
 panelTitle.BackgroundTransparency = 1
-panelTitle.Text = "REZ'S DEFENDER"
+panelTitle.Text = "rezhub"
 panelTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
 panelTitle.TextSize = 13
+panelTitle.TextStrokeTransparency = 0.6
 panelTitle.Font = Enum.Font.GothamBold
 panelTitle.TextXAlignment = Enum.TextXAlignment.Left
 panelTitle.TextYAlignment = Enum.TextYAlignment.Center
@@ -1966,11 +1941,11 @@ panelTitle.Parent = titleBar
 
 local textGradient = Instance.new("UIGradient")
 textGradient.Color = ColorSequence.new({
-	ColorSequenceKeypoint.new(0, Color3.fromRGB(140, 140, 140)),
-	ColorSequenceKeypoint.new(0.2, Color3.fromRGB(255, 255, 255)),
-	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(160, 160, 160)),
-	ColorSequenceKeypoint.new(0.8, Color3.fromRGB(255, 255, 255)),
-	ColorSequenceKeypoint.new(1, Color3.fromRGB(140, 140, 140)),
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(170, 126, 38)),
+	ColorSequenceKeypoint.new(0.2, Color3.fromRGB(255, 244, 205)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(212, 170, 55)),
+	ColorSequenceKeypoint.new(0.8, Color3.fromRGB(255, 244, 205)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(170, 126, 38)),
 })
 textGradient.Parent = panelTitle
 
@@ -1978,52 +1953,79 @@ task.spawn(function()
 	while screenGui and screenGui.Parent do
 		textGradient.Rotation = 25
 		textGradient.Offset = Vector2.new(-1, 0)
-		local anim = TweenService:Create(textGradient, TweenInfo.new(4, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+		local anim = TweenService:Create(textGradient, TweenInfo.new(2.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
 			Offset = Vector2.new(1, 0),
 		})
 		anim:Play()
 		anim.Completed:Wait()
-		task.wait(0.5)
+		task.wait(0.25)
 	end
 end)
 
+-- Minimize button (36x36 touch target)
 local minimizeButton = Instance.new("TextButton")
 minimizeButton.Size = UDim2.new(0, 36, 0, 36)
 minimizeButton.Position = UDim2.new(1, -84, 0, 4)
-minimizeButton.BackgroundColor3 = Color3.fromRGB(80, 120, 180)
+minimizeButton.BackgroundColor3 = Color3.fromRGB(48, 37, 14)
 minimizeButton.Text = "─"
-minimizeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+minimizeButton.TextColor3 = Color3.fromRGB(255, 224, 138)
 minimizeButton.TextSize = 18
 minimizeButton.Font = Enum.Font.GothamBold
 minimizeButton.ZIndex = 5
 minimizeButton.Parent = titleBar
 Instance.new("UICorner", minimizeButton).CornerRadius = UDim.new(0, 8)
 
+do
+	local s = Instance.new("UIStroke")
+	s.Color = Color3.fromRGB(212, 175, 55)
+	s.Thickness = 1.2
+	s.Transparency = 0.25
+	s.Parent = minimizeButton
+end
+
+-- Close button (hides panel, shows tray button; 36x36 touch target)
 local closeButton = Instance.new("TextButton")
 closeButton.Size = UDim2.new(0, 36, 0, 36)
 closeButton.Position = UDim2.new(1, -42, 0, 4)
-closeButton.BackgroundColor3 = Color3.fromRGB(200, 70, 85)
+closeButton.BackgroundColor3 = Color3.fromRGB(66, 42, 18)
 closeButton.Text = "×"
-closeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeButton.TextColor3 = Color3.fromRGB(255, 220, 140)
 closeButton.TextSize = 22
 closeButton.Font = Enum.Font.GothamBold
 closeButton.ZIndex = 5
 closeButton.Parent = titleBar
 Instance.new("UICorner", closeButton).CornerRadius = UDim.new(0, 8)
 
+do
+	local s = Instance.new("UIStroke")
+	s.Color = Color3.fromRGB(212, 175, 55)
+	s.Thickness = 1.2
+	s.Transparency = 0.25
+	s.Parent = closeButton
+end
+
 minimizeButton.MouseEnter:Connect(function()
-	TweenService:Create(minimizeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(100, 140, 200)}):Play()
+	local s = minimizeButton:FindFirstChildOfClass("UIStroke")
+	TweenService:Create(minimizeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(88, 67, 24)}):Play()
+	if s then TweenService:Create(s, TweenInfo.new(0.2), {Transparency = 0, Color = Color3.fromRGB(255, 220, 120)}):Play() end
 end)
 minimizeButton.MouseLeave:Connect(function()
-	TweenService:Create(minimizeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(80, 120, 180)}):Play()
+	local s = minimizeButton:FindFirstChildOfClass("UIStroke")
+	TweenService:Create(minimizeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(48, 37, 14)}):Play()
+	if s then TweenService:Create(s, TweenInfo.new(0.2), {Transparency = 0.25, Color = Color3.fromRGB(212, 175, 55)}):Play() end
 end)
 closeButton.MouseEnter:Connect(function()
-	TweenService:Create(closeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(220, 90, 105)}):Play()
+	local s = closeButton:FindFirstChildOfClass("UIStroke")
+	TweenService:Create(closeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(112, 68, 26)}):Play()
+	if s then TweenService:Create(s, TweenInfo.new(0.2), {Transparency = 0, Color = Color3.fromRGB(255, 220, 120)}):Play() end
 end)
 closeButton.MouseLeave:Connect(function()
-	TweenService:Create(closeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(200, 70, 85)}):Play()
+	local s = closeButton:FindFirstChildOfClass("UIStroke")
+	TweenService:Create(closeButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(66, 42, 18)}):Play()
+	if s then TweenService:Create(s, TweenInfo.new(0.2), {Transparency = 0.25, Color = Color3.fromRGB(212, 175, 55)}):Play() end
 end)
 
+-- Content
 local contentContainer = Instance.new("Frame")
 contentContainer.Name = "ContentContainer"
 contentContainer.Size = UDim2.new(1, -16, 1, -52)
@@ -2031,8 +2033,9 @@ contentContainer.Position = UDim2.new(0, 8, 0, 48)
 contentContainer.BackgroundTransparency = 1
 contentContainer.Parent = controlPanel
 
-local QUICK_BUTTON_WIDTH = 100
-local QUICK_BUTTON_HEIGHT = 44
+-- Floating quick actions (separate from the panel, draggable, saved positions)
+local QUICK_BUTTON_WIDTH = 78
+local QUICK_BUTTON_HEIGHT = 32
 local quickButtons = {}
 
 local function viewportSize()
@@ -2074,26 +2077,37 @@ local function createQuickButton(text, color, key, fallback)
 	button.BackgroundColor3 = color
 	button.BorderSizePixel = 0
 	button.Text = text
-	button.TextColor3 = Color3.fromRGB(255, 255, 255)
-	button.TextSize = 13
+	button.TextColor3 = Color3.fromRGB(255, 226, 150)
+	button.TextSize = 10
 	button.Font = Enum.Font.GothamBold
 	button.AutoButtonColor = false
 	button.Active = true
 	button.Parent = screenGui
-	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 10)
+	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 8)
+
+	local sheen = Instance.new("UIGradient")
+	sheen.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(150, 135, 100)),
+		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 250, 235)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(150, 135, 100)),
+	})
+	sheen.Rotation = 35
+	sheen.Parent = button
 
 	local stroke = Instance.new("UIStroke")
-	stroke.Color = color:Lerp(Color3.fromRGB(255, 255, 255), 0.35)
-	stroke.Thickness = 1.4
+	stroke.Color = Color3.fromRGB(212, 175, 55)
+	stroke.Thickness = 1.2
 	stroke.Transparency = 0.2
 	stroke.Parent = button
 
-	local hoverColor = color:Lerp(Color3.fromRGB(255, 255, 255), 0.15)
+	local hoverColor = color:Lerp(Color3.fromRGB(255, 205, 95), 0.35)
 	button.MouseEnter:Connect(function()
 		TweenService:Create(button, TweenInfo.new(0.15), {BackgroundColor3 = hoverColor}):Play()
+		TweenService:Create(stroke, TweenInfo.new(0.15), {Color = Color3.fromRGB(255, 226, 130), Transparency = 0}):Play()
 	end)
 	button.MouseLeave:Connect(function()
 		TweenService:Create(button, TweenInfo.new(0.15), {BackgroundColor3 = color}):Play()
+		TweenService:Create(stroke, TweenInfo.new(0.15), {Color = Color3.fromRGB(212, 175, 55), Transparency = 0.2}):Play()
 	end)
 
 	applyQuickPosition(button, quickButtonPositions[key] or fallback)
@@ -2142,8 +2156,11 @@ local function makeQuickButtonDraggable(button, key, onTap)
 		onTap()
 	end
 
+	-- GuiButton tap path (second chance for mobile if UIS end is swallowed).
 	local function guiTap()
 		if pressInput and dragging then
+			-- Release arrived through the GUI while UIS never sent InputEnded:
+			-- finish the drag here and clear the press so this button cannot latch.
 			clearPress()
 			finishDrag()
 			return
@@ -2171,6 +2188,7 @@ local function makeQuickButtonDraggable(button, key, onTap)
 
 		local delta = input.Position - pressStart
 		if not dragging then
+			-- Mobile fingers jitter; wait until it is a real drag before moving.
 			if math.abs(delta.X) <= TAP_MOVE_LIMIT and math.abs(delta.Y) <= TAP_MOVE_LIMIT then
 				return
 			end
@@ -2200,6 +2218,7 @@ local function makeQuickButtonDraggable(button, key, onTap)
 		clearPress()
 
 		if wasDragging then
+			-- Dragging a button must never trigger its tap action.
 			finishDrag()
 		else
 			fireTap()
@@ -2210,158 +2229,448 @@ local function makeQuickButtonDraggable(button, key, onTap)
 	button.MouseButton1Click:Connect(guiTap)
 end
 
-local quickClone = { buttonRef = nil, busy = false, feedbackToken = 0 }
+--=====================================================================
+-- Prompt actions: autograb, auto steal nearest, reset, ragdoll tech
+--=====================================================================
+local startPromptFeatures
+local runRagdollTech
+local runResetCharacter
+local runFlashInvis
+;(function()
+local function firePromptConnections(prompt, signalName)
+	if not prompt or not prompt.Parent then return false end
+	local okSignal, signal = pcall(function() return prompt[signalName] end)
+	if not okSignal or signal == nil then return false end
+	local fired = false
+	local connections = adminPanelGui.getSignalConnections(signal)
+	if connections then
+		for _, connection in ipairs(connections) do
+			if adminPanelGui.fireConnection(connection) then
+				fired = true
+			end
+		end
+	end
+	return fired
+end
 
-function quickClone.setButtonText(text, duration)
-	if not quickClone.buttonRef or not quickClone.buttonRef.Parent then return end
-	quickClone.feedbackToken = quickClone.feedbackToken + 1
-	local token = quickClone.feedbackToken
-	quickClone.buttonRef.Text = text
-	if duration then
-		task.delay(duration, function()
-			if token == quickClone.feedbackToken and quickClone.buttonRef and quickClone.buttonRef.Parent then
-				quickClone.buttonRef.Text = "CLONE"
+local function fireProximityPrompt(prompt)
+	local firepp = getExecutorFn("fireproximityprompt")
+	if firepp then
+		return pcall(firepp, prompt)
+	end
+	return false
+end
+
+local function completePrompt(prompt)
+	if not prompt or not prompt.Parent then return end
+	if fireProximityPrompt(prompt) then return end
+	firePromptConnections(prompt, "Triggered")
+	firePromptConnections(prompt, "PromptButtonHoldEnded")
+end
+
+-- Auto Steal (Nearest): ported from Stary Auto Steal logic (UI removed).
+local stealState = {
+	radius = 61,
+	duration = 1.3,
+	delayRadius = 9,
+	stopTime = 0.96,
+	stopEnabled = true,
+	isStealing = false,
+	generation = 0,
+	data = setmetatable({}, { __mode = "k" }),
+}
+
+local function isOwnStealPlot(plot)
+	local sign = plot and plot:FindFirstChild("PlotSign")
+	if not sign then return false end
+	local yourBase = sign:FindFirstChild("YourBase")
+	return yourBase ~= nil and yourBase:IsA("BillboardGui") and yourBase.Enabled == true
+end
+
+local function findNearestStealPrompt()
+	local character = LocalPlayer.Character
+	if not character then return nil, nil end
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not root then return nil, nil end
+	local plots = workspace:FindFirstChild("Plots")
+	if not plots then return nil, nil end
+
+	local nearestPrompt, nearestDist, nearestName = nil, math.huge, nil
+
+	for _, plot in ipairs(plots:GetChildren()) do
+		if not isOwnStealPlot(plot) then
+			local pods = plot:FindFirstChild("AnimalPodiums")
+			if pods then
+				for _, pod in ipairs(pods:GetChildren()) do
+					pcall(function()
+						local base = pod:FindFirstChild("Base")
+						local spawn = base and base:FindFirstChild("Spawn")
+						if spawn then
+							local dist = (spawn.Position - root.Position).Magnitude
+							if dist < nearestDist and dist <= stealState.radius then
+								local att = spawn:FindFirstChild("PromptAttachment")
+								if att then
+									for _, child in ipairs(att:GetChildren()) do
+										if child:IsA("ProximityPrompt") and child.ActionText
+											and string.find(tostring(child.ActionText), "Steal", 1, true) then
+											nearestPrompt = child
+											nearestDist = dist
+											nearestName = pod.Name
+											break
+										end
+									end
+								end
+							end
+						end
+					end)
+				end
+			end
+		end
+	end
+
+	return nearestPrompt, nearestName
+end
+
+local function collectStealConnections(prompt, signalName)
+	local result = {}
+	local okSignal, signal = pcall(function() return prompt[signalName] end)
+	if not okSignal or signal == nil then return result end
+	local connections = adminPanelGui.getSignalConnections(signal)
+	if connections then
+		for _, connection in ipairs(connections) do
+			if connection then
+				local okFn, fn = pcall(function() return connection.Function end)
+				if okFn and type(fn) == "function" then
+					result[#result + 1] = fn
+				else
+					result[#result + 1] = connection
+				end
+			end
+		end
+	end
+	return result
+end
+
+local function fireStealEntries(entries)
+	for _, entry in ipairs(entries) do
+		task.spawn(function()
+			if type(entry) == "function" then
+				pcall(entry)
+			else
+				adminPanelGui.fireConnection(entry)
 			end
 		end)
 	end
 end
 
-function quickClone.fireTeleportButton(button)
-	if not button then return false end
-	local signals = {}
-	for _, name in ipairs({"MouseButton1Click", "MouseButton1Up", "Activated"}) do
-		local ok, signal = pcall(function() return button[name] end)
-		if ok and signal ~= nil then
-			signals[#signals + 1] = signal
-		end
-	end
-	if #signals == 0 then return false end
-
-	local firedViaSignal = false
-	local firesignalFn = adminPanelGui.getFiresignalFn()
-	if firesignalFn then
-		for _, signal in ipairs(signals) do
-			if pcall(firesignalFn, signal) then
-				firedViaSignal = true
-			end
-		end
-	end
-	if firedViaSignal then return true end
-
-	local firedViaConnection = false
-	for _, signal in ipairs(signals) do
-		local connections = adminPanelGui.getSignalConnections(signal)
-		if connections then
-			for _, connection in ipairs(connections) do
-				if adminPanelGui.fireConnection(connection) then
-					firedViaConnection = true
-				end
-			end
-		end
-	end
-	return firedViaConnection
+local function fireStealTrigger(prompt, podName, triggerEntries)
+	pcall(function()
+		fireStealEntries(triggerEntries)
+		local remote = ReplicatedStorage:FindFirstChild("StealAnimal")
+		if remote and podName then remote:FireServer(podName) end
+		if prompt then prompt:Fire() end
+	end)
 end
 
-function quickClone.run()
-	if quickClone.busy then return end
+local function executeSteal(prompt, podName)
+	if stealState.isStealing then return end
 
-	local character = LocalPlayer.Character
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if not humanoid then
-		quickClone.setButtonText("NO CHAR", 1.2)
-		return
+	local data = stealState.data[prompt]
+	if not data then
+		data = {
+			hold = collectStealConnections(prompt, "PromptButtonHoldBegan"),
+			trigger = collectStealConnections(prompt, "Triggered"),
+			ready = true,
+		}
+		stealState.data[prompt] = data
 	end
-
-	local backpack = LocalPlayer:FindFirstChild("Backpack")
-	local cloner = character:FindFirstChild("Quantum Cloner")
-		or (backpack and backpack:FindFirstChild("Quantum Cloner"))
-	if not cloner then
-		local containers = {}
-		if backpack then table.insert(containers, backpack) end
-		if character then table.insert(containers, character) end
-		for _, container in ipairs(containers) do
-			for _, item in ipairs(container:GetChildren()) do
-				if item:IsA("Tool") and string.find(string.lower(item.Name), "cloner", 1, true) then
-					cloner = item
-					break
-				end
-			end
-			if cloner then break end
-		end
-	end
-	if not cloner then
-		quickClone.setButtonText("NO TOOL", 1.2)
-		return
-	end
-
-	quickClone.busy = true
-	quickClone.setButtonText("...", nil)
+	if not data.ready then return end
+	data.ready = false
+	stealState.isStealing = true
+	local generation = stealState.generation
+	local handedOff = false
 
 	task.spawn(function()
-		local ok, result = pcall(function()
-			if cloner.Parent ~= character then
-				pcall(function() humanoid:EquipTool(cloner) end)
-				task.wait()
+		pcall(function()
+			fireStealEntries(data.hold)
+
+			local startTime = tick()
+			local duration = stealState.duration
+			local promptFired = false
+
+			local function stillActive()
+				return autoStealEnabled and stealState.generation == generation and stealState.isStealing
 			end
 
-			local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
-
-			local function findTeleportButton()
-				local toolsFrames = playerGui and playerGui:FindFirstChild("ToolsFrames")
-				local quantumCloner = toolsFrames and toolsFrames:FindFirstChild("QuantumCloner")
-				return quantumCloner and quantumCloner:FindFirstChild("TeleportToClone")
+			local function promptInStealRange()
+				if not prompt or not prompt.Parent or not prompt.Parent.Parent then return false end
+				local char = LocalPlayer.Character
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				if hrp and (hrp.Position - prompt.Parent.Parent.Position).Magnitude > stealState.radius then
+					return false
+				end
+				return true
 			end
 
-			local activated = false
-			local function activateCloner()
-				if activated then return end
-				activated = true
-				pcall(function() cloner:Activate() end)
-			end
+			if stealState.stopEnabled then
+				while stillActive() do
+					local elapsed = tick() - startTime
+					if elapsed >= stealState.stopTime then break end
+					if not promptInStealRange() then break end
+					task.wait()
+				end
 
-			local teleportButton = findTeleportButton()
-			if teleportButton then activateCloner() end
-			for _ = 1, 10 do
-				if teleportButton then break end
-				activateCloner()
-				task.wait(0.05)
-				teleportButton = findTeleportButton()
-			end
-			if not teleportButton then return false end
+				local phase2Timeout = math.max(2.99 - stealState.stopTime - math.max(duration - stealState.stopTime, 0), 0.05)
+				local phase2Start = tick()
+				local phase2Abort = false
+				local chainNext = false
 
-			activateCloner()
-			task.wait(0.05)
-			pcall(function() teleportButton.Visible = true end)
-			return quickClone.fireTeleportButton(teleportButton)
+				while stillActive() do
+					if tick() - phase2Start >= phase2Timeout then
+						chainNext = true
+						break
+					end
+					if not prompt.Parent or not prompt.Parent.Parent then
+						phase2Abort = true
+						break
+					end
+					local char = LocalPlayer.Character
+					local hrp = char and char:FindFirstChild("HumanoidRootPart")
+					if hrp then
+						local dist = (hrp.Position - prompt.Parent.Parent.Position).Magnitude
+						if dist <= stealState.delayRadius then
+							break
+						elseif dist > stealState.radius then
+							phase2Abort = true
+							break
+						end
+					end
+					task.wait()
+				end
+
+				if chainNext and stillActive() then
+					stealState.isStealing = false
+					data.ready = true
+					task.wait()
+					if autoStealEnabled and stealState.generation == generation then
+						local newPrompt, newName = findNearestStealPrompt()
+						if newPrompt then
+							handedOff = true
+							executeSteal(newPrompt, newName)
+						end
+					end
+					return
+				end
+
+				if not phase2Abort and stillActive() then
+					local fillStart = tick()
+					local fillDuration = math.max(duration - stealState.stopTime, 0.05)
+					while stillActive() do
+						local fp = math.clamp((tick() - fillStart) / fillDuration, 0, 1)
+						if fp >= 1 and not promptFired then
+							promptFired = true
+							fireStealTrigger(prompt, podName, data.trigger)
+							break
+						end
+						task.wait()
+					end
+				end
+			else
+				while stillActive() do
+					local elapsed = tick() - startTime
+					if not prompt.Parent or not prompt.Parent.Parent then break end
+					if not promptInStealRange() then break end
+					if elapsed >= duration and not promptFired then
+						promptFired = true
+						fireStealTrigger(prompt, podName, data.trigger)
+						break
+					end
+					task.wait()
+				end
+			end
 		end)
 
-		quickClone.busy = false
-		if ok and result then
-			quickClone.setButtonText("CLONED", 1.2)
-		else
-			quickClone.setButtonText("NO UI", 1.2)
+		data.ready = true
+		if not handedOff and stealState.generation == generation then
+			stealState.isStealing = false
 		end
 	end)
 end
 
+startPromptFeatures = function()
+	ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt, player)
+		if not autoGrabEnabled then return end
+		if player and player ~= LocalPlayer then return end
+		local action = ""
+		pcall(function() action = string.lower(tostring(prompt.ActionText or "")) end)
+		if action ~= "grab" and action ~= "place" and action ~= "toggle"
+			and action ~= "purchase" and action ~= "steal" then
+			return
+		end
+		task.spawn(function()
+			task.wait(action == "steal" and 0.08 or 0.04)
+			if autoGrabEnabled then
+				completePrompt(prompt)
+			end
+		end)
+	end)
+
+	RunService.Heartbeat:Connect(function()
+		if not autoStealEnabled then
+			if stealState.isStealing then
+				stealState.generation = stealState.generation + 1
+				for _, data in pairs(stealState.data) do
+					data.ready = true
+				end
+				stealState.isStealing = false
+			end
+			return
+		end
+		if stealState.isStealing then return end
+		local prompt, podName = findNearestStealPrompt()
+		if prompt then executeSteal(prompt, podName) end
+	end)
+end
+
+local function findGiantPotion()
+	local character = LocalPlayer.Character
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	local potion = character and character:FindFirstChild("Giant Potion")
+		or backpack and backpack:FindFirstChild("Giant Potion")
+	if potion then return potion end
+	for _, box in ipairs({character, backpack}) do
+		if box then
+			for _, item in ipairs(box:GetChildren()) do
+				if item:IsA("Tool") then
+					local lower = string.lower(item.Name)
+					if lower == "giant potion" or lower == "giantpotion"
+						or (lower:find("giant", 1, true) and lower:find("potion", 1, true)) then
+						return item
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local ragdollTechBusy = false
+
+runRagdollTech = function(button)
+	if ragdollTechBusy then return end
+	ragdollTechBusy = true
+	if button then button.Text = "..." end
+	task.spawn(function()
+		pcall(function()
+			local character = LocalPlayer.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			if not (character and humanoid) then return end
+			local potion = findGiantPotion()
+			if potion then
+				if potion.Parent ~= character then
+					pcall(function() humanoid:EquipTool(potion) end)
+				end
+				local equipDeadline = os.clock() + 0.5
+				while potion.Parent ~= character and os.clock() < equipDeadline do
+					task.wait()
+				end
+				if potion.Parent == character then
+					pcall(function() potion:Activate() end)
+				end
+				local potionDeadline = os.clock() + 2
+				while os.clock() < potionDeadline do
+					if LocalPlayer:GetAttribute("GiantPotion") ~= nil then break end
+					task.wait(0.05)
+				end
+			end
+			sendCommand("ragdoll", LocalPlayer)
+		end)
+		ragdollTechBusy = false
+		if button and button.Parent then button.Text = "RAGDOLL TECH" end
+	end)
+end
+
+runResetCharacter = function(button)
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid.Health = 0
+	elseif character then
+		pcall(function() character:BreakJoints() end)
+	end
+	if button then button.Text = "RESET" end
+end
+
+local flashInvisBusy = false
+local function toolAction(toolName, timeout)
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then return false end
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	local tool = character:FindFirstChild(toolName)
+		or backpack and backpack:FindFirstChild(toolName)
+	if not (tool and tool:IsA("Tool")) then return false end
+	if tool.Parent ~= character then
+		pcall(function() humanoid:EquipTool(tool) end)
+		local deadline = os.clock() + (timeout or 1)
+		while tool.Parent ~= character and os.clock() < deadline do
+			task.wait()
+		end
+	end
+	if tool.Parent ~= character then return false end
+	return pcall(function() tool:Activate() end)
+end
+
+-- Ported from LAPEACEHUB: Flash Teleport then Invisibility Cloak.
+runFlashInvis = function(button)
+	if flashInvisBusy then return end
+	flashInvisBusy = true
+	if button then button.Text = "..." end
+	task.spawn(function()
+		pcall(function()
+			toolAction("Flash Teleport", 1)
+			task.wait(0.15)
+			toolAction("Invisibility Cloak", 1)
+			task.wait(0.1)
+		end)
+		flashInvisBusy = false
+		if button and button.Parent then button.Text = "FLASH+INVIS" end
+	end)
+end
+end)()
+
+do
 local leaveButton = createQuickButton(
 	"LEAVE",
-	Color3.fromRGB(200, 70, 85),
+	Color3.fromRGB(36, 27, 11),
 	"Leave",
-	{ x = 0.02, y = 0.42 }
+	{ x = 0.02, y = 0.32 }
 )
 local apButton = createQuickButton(
 	"AP CLOSEST",
-	Color3.fromRGB(130, 90, 220),
+	Color3.fromRGB(52, 39, 14),
 	"ApClosest",
-	{ x = 0.02, y = 0.58 }
+	{ x = 0.02, y = 0.42 }
 )
-quickClone.buttonRef = createQuickButton(
-	"CLONE",
-	Color3.fromRGB(55, 145, 220),
-	"QuickClone",
-	{ x = 0.02, y = 0.74 }
+local resetButton = createQuickButton(
+	"RESET",
+	Color3.fromRGB(68, 50, 16),
+	"Reset",
+	{ x = 0.02, y = 0.52 }
 )
+local ragdollTechButton = createQuickButton(
+	"RAGDOLL TECH",
+	Color3.fromRGB(44, 32, 12),
+	"RagdollTech",
+	{ x = 0.02, y = 0.62 }
+)
+local flashInvisButton = createQuickButton(
+	"FLASH+INVIS",
+	Color3.fromRGB(60, 44, 14),
+	"FlashInvis",
+	{ x = 0.02, y = 0.72 }
+)
+flashInvisButton.TextSize = 9
 
 makeQuickButtonDraggable(leaveButton, "Leave", function()
 	LocalPlayer:Kick("rezhub kicked you")
@@ -2371,6 +2680,7 @@ local apBusy = false
 local apLastRunAt = 0
 makeQuickButtonDraggable(apButton, "ApClosest", function()
 	if apBusy then return end
+	-- Guards against a duplicate tap event starting a second cycle.
 	if tick() - apLastRunAt < 1 then return end
 	apLastRunAt = tick()
 	apBusy = true
@@ -2383,9 +2693,18 @@ makeQuickButtonDraggable(apButton, "ApClosest", function()
 	end)
 end)
 
-makeQuickButtonDraggable(quickClone.buttonRef, "QuickClone", function()
-	quickClone.run()
+makeQuickButtonDraggable(resetButton, "Reset", function()
+	runResetCharacter(resetButton)
 end)
+
+makeQuickButtonDraggable(ragdollTechButton, "RagdollTech", function()
+	runRagdollTech(ragdollTechButton)
+end)
+
+makeQuickButtonDraggable(flashInvisButton, "FlashInvis", function()
+	runFlashInvis(flashInvisButton)
+end)
+end
 
 local toggleScroll = Instance.new("ScrollingFrame")
 toggleScroll.Name = "Toggles"
@@ -2393,18 +2712,42 @@ toggleScroll.Size = UDim2.new(1, 0, 1, 0)
 toggleScroll.BackgroundTransparency = 1
 toggleScroll.BorderSizePixel = 0
 toggleScroll.ScrollBarThickness = 4
-toggleScroll.ScrollBarImageColor3 = Color3.fromRGB(80, 120, 180)
+toggleScroll.ScrollBarImageColor3 = Color3.fromRGB(212, 175, 55)
 toggleScroll.ScrollingDirection = Enum.ScrollingDirection.Y
-toggleScroll.CanvasSize = UDim2.new(0, 0, 0, 524)
+toggleScroll.CanvasSize = UDim2.new(0, 0, 0, 384)
 toggleScroll.Parent = contentContainer
 
+-- Toggle builder
 local TOGGLES = {}
+local TOGGLE_THEME = {
+	phase = 0,
+	offBg = Color3.fromRGB(25, 20, 12),
+	offStroke = Color3.fromRGB(112, 88, 38),
+	offSwitch = Color3.fromRGB(46, 38, 24),
+	offSlider = Color3.fromRGB(158, 140, 98),
+	offLabel = Color3.fromRGB(178, 162, 128),
+	onLabel = Color3.fromRGB(255, 240, 196),
+	gold = Color3.fromRGB(212, 175, 55),
+	bright = Color3.fromRGB(255, 224, 132),
+}
+
+local function toggleGradient(enabled, onColor)
+	local edge = enabled and Color3.fromRGB(112, 98, 70) or Color3.fromRGB(120, 104, 74)
+	local center = enabled and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(255, 246, 224)
+	return ColorSequence.new({
+		ColorSequenceKeypoint.new(0, edge),
+		ColorSequenceKeypoint.new(0.5, center),
+		ColorSequenceKeypoint.new(1, edge),
+	})
+end
 
 local function createToggleButton(text, yPos, enabled, onColor, key)
+	local T = TOGGLE_THEME
+	T.phase = T.phase + 1
 	local button = Instance.new("TextButton")
-	button.Size = UDim2.new(1, -6, 0, 52)
+	button.Size = UDim2.new(1, -6, 0, 44)
 	button.Position = UDim2.new(0, 0, 0, yPos)
-	button.BackgroundColor3 = Color3.fromRGB(20, 28, 38)
+	button.BackgroundColor3 = enabled and onColor or T.offBg
 	button.BorderSizePixel = 0
 	button.Text = ""
 	button.AutoButtonColor = false
@@ -2412,55 +2755,43 @@ local function createToggleButton(text, yPos, enabled, onColor, key)
 	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 8)
 
 	local btnStroke = Instance.new("UIStroke")
-	btnStroke.Color = enabled and onColor or Color3.fromRGB(50, 60, 75)
+	btnStroke.Color = enabled and T.bright or T.offStroke
 	btnStroke.Thickness = 1.5
-	btnStroke.Transparency = enabled and 0 or 0.5
+	btnStroke.Transparency = enabled and 0 or 0.35
 	btnStroke.Parent = button
 
 	local btnGradient = Instance.new("UIGradient")
-	btnGradient.Color = ColorSequence.new({
-		ColorSequenceKeypoint.new(0, enabled and onColor or Color3.fromRGB(20, 28, 38)),
-		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(20, 28, 38)),
-		ColorSequenceKeypoint.new(1, enabled and onColor or Color3.fromRGB(20, 28, 38)),
-	})
-	btnGradient.Transparency = NumberSequence.new(0.85)
-	btnGradient.Rotation = 90
+	btnGradient.Color = toggleGradient(enabled, onColor)
+	btnGradient.Rotation = 45
 	btnGradient.Parent = button
 
 	local label = Instance.new("TextLabel")
-	label.Size = UDim2.new(1, -62, 1, 0)
-	label.Position = UDim2.new(0, 10, 0, 0)
+	label.Size = UDim2.new(1, -56, 1, 0)
+	label.Position = UDim2.new(0, 8, 0, 0)
 	label.BackgroundTransparency = 1
 	label.Text = text
-	label.TextColor3 = enabled and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(160, 170, 185)
-	label.TextSize = 11
+	label.TextColor3 = enabled and T.onLabel or T.offLabel
+	label.TextSize = 10
 	label.Font = Enum.Font.GothamBold
 	label.TextXAlignment = Enum.TextXAlignment.Left
 	label.TextWrapped = true
 	label.Parent = button
 
 	local switchBG = Instance.new("Frame")
-	switchBG.Size = UDim2.new(0, 42, 0, 22)
-	switchBG.Position = UDim2.new(1, -46, 0.5, -11)
-	switchBG.BackgroundColor3 = enabled and onColor or Color3.fromRGB(35, 45, 60)
+	switchBG.Size = UDim2.new(0, 38, 0, 20)
+	switchBG.Position = UDim2.new(1, -42, 0.5, -10)
+	switchBG.BackgroundColor3 = enabled and onColor or T.offSwitch
 	switchBG.BorderSizePixel = 0
 	switchBG.Parent = button
 	Instance.new("UICorner", switchBG).CornerRadius = UDim.new(1, 0)
 
 	local slider = Instance.new("Frame")
-	slider.Size = UDim2.new(0, 16, 0, 16)
-	slider.Position = enabled and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
-	slider.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	slider.Size = UDim2.new(0, 14, 0, 14)
+	slider.Position = enabled and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+	slider.BackgroundColor3 = enabled and Color3.fromRGB(255, 246, 214) or T.offSlider
 	slider.BorderSizePixel = 0
 	slider.Parent = switchBG
 	Instance.new("UICorner", slider).CornerRadius = UDim.new(1, 0)
-
-	button.MouseEnter:Connect(function()
-		TweenService:Create(button, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(25, 33, 43)}):Play()
-	end)
-	button.MouseLeave:Connect(function()
-		TweenService:Create(button, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(20, 28, 38)}):Play()
-	end)
 
 	local record = {
 		key = key,
@@ -2471,32 +2802,69 @@ local function createToggleButton(text, yPos, enabled, onColor, key)
 		label = label,
 		gradient = btnGradient,
 		onColor = onColor,
+		enabled = enabled,
+		phase = T.phase,
 	}
 	TOGGLES[key] = record
+
+	button.MouseEnter:Connect(function()
+		local hoverBg = record.enabled and record.onColor:Lerp(Color3.fromRGB(255, 220, 120), 0.18)
+			or Color3.fromRGB(42, 34, 18)
+		TweenService:Create(button, TweenInfo.new(0.2), {BackgroundColor3 = hoverBg}):Play()
+		TweenService:Create(btnStroke, TweenInfo.new(0.2), {Transparency = 0, Color = T.bright}):Play()
+	end)
+	button.MouseLeave:Connect(function()
+		local baseBg = record.enabled and record.onColor or T.offBg
+		local baseStroke = record.enabled and T.bright or T.offStroke
+		TweenService:Create(button, TweenInfo.new(0.2), {BackgroundColor3 = baseBg}):Play()
+		TweenService:Create(btnStroke, TweenInfo.new(0.2), {Transparency = record.enabled and 0 or 0.35, Color = baseStroke}):Play()
+	end)
+
 	return record
 end
 
 local function applyToggleVisual(rec, on)
 	if not rec then return end
-
+	local T = TOGGLE_THEME
+	rec.enabled = on
 	local ti = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-	local color = on and rec.onColor or Color3.fromRGB(35, 45, 60)
-	local strokeColor = on and rec.onColor or Color3.fromRGB(50, 60, 75)
-	local sliderPos = on and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
-	local labelColor = on and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(160, 170, 185)
+	local color = on and rec.onColor or T.offBg
+	local strokeColor = on and T.bright or T.offStroke
+	local sliderPos = on and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
 
-	TweenService:Create(rec.stroke, ti, {Color = strokeColor, Transparency = on and 0 or 0.5}):Play()
-	TweenService:Create(rec.bg, ti, {BackgroundColor3 = color}):Play()
-	TweenService:Create(rec.slider, ti, {Position = sliderPos}):Play()
-	TweenService:Create(rec.label, ti, {TextColor3 = labelColor}):Play()
+	TweenService:Create(rec.button, ti, {BackgroundColor3 = color}):Play()
+	TweenService:Create(rec.stroke, ti, {Color = strokeColor, Transparency = on and 0 or 0.35}):Play()
+	TweenService:Create(rec.bg, ti, {BackgroundColor3 = on and rec.onColor or T.offSwitch}):Play()
+	TweenService:Create(rec.slider, ti, {
+		Position = sliderPos,
+		BackgroundColor3 = on and Color3.fromRGB(255, 246, 214) or T.offSlider,
+	}):Play()
+	TweenService:Create(rec.label, ti, {TextColor3 = on and T.onLabel or T.offLabel}):Play()
 
-	rec.gradient.Color = ColorSequence.new({
-		ColorSequenceKeypoint.new(0, on and rec.onColor or Color3.fromRGB(20, 28, 38)),
-		ColorSequenceKeypoint.new(0.5, Color3.fromRGB(20, 28, 38)),
-		ColorSequenceKeypoint.new(1, on and rec.onColor or Color3.fromRGB(20, 28, 38)),
-	})
+	rec.gradient.Color = toggleGradient(on, rec.onColor)
 end
 
+-- Animated gold sheen sweeping across active toggles.
+task.spawn(function()
+	local t = 0
+	while screenGui and screenGui.Parent do
+		t = t + 0.05
+		for _, rec in pairs(TOGGLES) do
+			if rec.enabled and rec.gradient and rec.gradient.Parent then
+				rec.gradient.Offset = Vector2.new(math.sin(t * 1.8 + rec.phase * 0.9) * 0.55, 0)
+			elseif rec.gradient and rec.gradient.Parent then
+				rec.gradient.Offset = Vector2.Zero
+			end
+		end
+		task.wait(0.05)
+	end
+end)
+
+--=====================================================================
+-- Aimbot (PlayerMouse tools: Laser Cape, Web Slinger, etc.)
+-- Ported from Rez Private aimbotStep/aimbotReapply.
+-- Aim-lock only: never auto-activates the tool (auto-spam is separate).
+--=====================================================================
 local aimbot = {
 	items = {},
 	heartConn = nil,
@@ -2610,24 +2978,10 @@ function aimbot.set(on)
 end
 
 local function setToggle(key, on)
-	if key == "spamKick" then
-		spamKickEnabled = on
-		if on then
-			spamNoKickEnabled = false
-			applyToggleVisual(TOGGLES.spamNoKick, false)
-			defenseArmedAt = tick() + 2
-		end
-	elseif key == "spamNoKick" then
+	if key == "spamNoKick" then
 		spamNoKickEnabled = on
 		if on then
-			spamKickEnabled = false
-			applyToggleVisual(TOGGLES.spamKick, false)
-			defenseArmedAt = tick() + 2
-		end
-	elseif key == "antiTP" then
-		antiTPEnabled = on
-		if on then
-			defenseArmedAt = tick() + 2
+			defenseArmedAt = 0
 		end
 	elseif key == "infiniteJump" then
 		infiniteJumpEnabled = on
@@ -2646,47 +3000,33 @@ local function setToggle(key, on)
 	elseif key == "aimbot" then
 		aimbotEnabled = on
 		aimbot.set(on)
-	elseif key == "miniPanel" then
-		miniPanelEnabled = on
-		if miniPanel then
-			miniPanel.Visible = on
-		end
-		if clampPanel then
-			task.defer(clampPanel)
-		end
+	elseif key == "autoGrab" then
+		autoGrabEnabled = on
+	elseif key == "autoSteal" then
+		autoStealEnabled = on
 	end
 
 	applyToggleVisual(TOGGLES[key], on)
 	saveConfig()
 end
 
-local kickToggle = createToggleButton("SPAM IF STEALING (KICK)", 0, spamKickEnabled, Color3.fromRGB(200, 80, 100), "spamKick")
-local noKickToggle = createToggleButton("SPAM IF STEALING (NO KICK)", 58, spamNoKickEnabled, Color3.fromRGB(80, 180, 120), "spamNoKick")
-local antiTPToggle = createToggleButton("ANTI-TP SCAM (RECOMMENDED)", 116, antiTPEnabled, Color3.fromRGB(220, 160, 70), "antiTP")
-local infiniteJumpToggle = createToggleButton("INFINITE JUMP", 174, infiniteJumpEnabled, Color3.fromRGB(100, 170, 255), "infiniteJump")
-local kickOnStealToggle = createToggleButton("KICK ON STEAL", 232, kickOnStealEnabled, Color3.fromRGB(230, 100, 70), "kickOnSteal")
-local miniPanelToggle = createToggleButton("PLAYER SPAM PANEL (MOBILE)", 290, miniPanelEnabled, Color3.fromRGB(150, 110, 235), "miniPanel")
-local playerESPToggle = createToggleButton("PLAYER ESP", 348, playerESPEnabled, Color3.fromRGB(255, 90, 90), "playerESP")
-local cloneESPToggle = createToggleButton("CLONE ESP", 406, cloneESPEnabled, Color3.fromRGB(95, 145, 255), "cloneESP")
-local aimbotToggle = createToggleButton("AIMBOT (LASER CAPE / WEB SLINGER)", 464, aimbotEnabled, Color3.fromRGB(80, 205, 170), "aimbot")
+local noKickToggle = createToggleButton("SPAM IF STEALING (NO KICK)", 0, spamNoKickEnabled, Color3.fromRGB(168, 128, 38), "spamNoKick")
+local infiniteJumpToggle = createToggleButton("INFINITE JUMP", 48, infiniteJumpEnabled, Color3.fromRGB(184, 142, 48), "infiniteJump")
+local kickOnStealToggle = createToggleButton("KICK ON STEAL", 96, kickOnStealEnabled, Color3.fromRGB(204, 120, 42), "kickOnSteal")
+local playerESPToggle = createToggleButton("PLAYER ESP", 144, playerESPEnabled, Color3.fromRGB(210, 154, 46), "playerESP")
+local cloneESPToggle = createToggleButton("CLONE ESP", 192, cloneESPEnabled, Color3.fromRGB(186, 148, 60), "cloneESP")
+local aimbotToggle = createToggleButton("AIMBOT (LASER CAPE / WEB SLINGER)", 240, aimbotEnabled, Color3.fromRGB(198, 168, 76), "aimbot")
+local autoGrabToggle = createToggleButton("AUTOGRAB (INSTANT PROMPTS)", 288, autoGrabEnabled, Color3.fromRGB(222, 170, 56), "autoGrab")
+local autoStealToggle = createToggleButton("AUTO STEAL (NEAREST)", 336, autoStealEnabled, Color3.fromRGB(190, 132, 44), "autoSteal")
 
-kickToggle.button.Activated:Connect(function()
-	setToggle("spamKick", not spamKickEnabled)
-end)
 noKickToggle.button.Activated:Connect(function()
 	setToggle("spamNoKick", not spamNoKickEnabled)
-end)
-antiTPToggle.button.Activated:Connect(function()
-	setToggle("antiTP", not antiTPEnabled)
 end)
 infiniteJumpToggle.button.Activated:Connect(function()
 	setToggle("infiniteJump", not infiniteJumpEnabled)
 end)
 kickOnStealToggle.button.Activated:Connect(function()
 	setToggle("kickOnSteal", not kickOnStealEnabled)
-end)
-miniPanelToggle.button.Activated:Connect(function()
-	setToggle("miniPanel", not miniPanelEnabled)
 end)
 playerESPToggle.button.Activated:Connect(function()
 	setToggle("playerESP", not playerESPEnabled)
@@ -2697,164 +3037,19 @@ end)
 aimbotToggle.button.Activated:Connect(function()
 	setToggle("aimbot", not aimbotEnabled)
 end)
+autoGrabToggle.button.Activated:Connect(function()
+	setToggle("autoGrab", not autoGrabEnabled)
+end)
+autoStealToggle.button.Activated:Connect(function()
+	setToggle("autoSteal", not autoStealEnabled)
+end)
 
-if spamKickEnabled and spamNoKickEnabled then
-	spamNoKickEnabled = false
-	applyToggleVisual(TOGGLES.spamNoKick, false)
-	saveConfig()
-end
-
+-- Restore saved aimbot hook if it was enabled last session
 if aimbotEnabled then
 	aimbot.set(true)
 end
 
-miniPanel = Instance.new("Frame")
-miniPanel.Name = "PlayerSpamPanel"
-miniPanel.Size = UDim2.new(1, 0, 0, 210)
-miniPanel.Position = UDim2.new(0, 0, 1, 8)
-miniPanel.BackgroundColor3 = Color3.fromRGB(15, 20, 28)
-miniPanel.BackgroundTransparency = 0.005
-miniPanel.BorderSizePixel = 0
-miniPanel.Visible = miniPanelEnabled
-miniPanel.Parent = controlPanel
-Instance.new("UICorner", miniPanel).CornerRadius = UDim.new(0, 12)
-
-local miniStroke = Instance.new("UIStroke")
-miniStroke.Color = Color3.fromRGB(150, 110, 235)
-miniStroke.Thickness = 2.4
-miniStroke.Transparency = 0.15
-miniStroke.Parent = miniPanel
-
-local miniTitleBar = Instance.new("Frame")
-miniTitleBar.Size = UDim2.new(1, 0, 0, 30)
-miniTitleBar.BackgroundColor3 = Color3.fromRGB(25, 35, 48)
-miniTitleBar.BorderSizePixel = 0
-miniTitleBar.Parent = miniPanel
-Instance.new("UICorner", miniTitleBar).CornerRadius = UDim.new(0, 12)
-
-local miniTitle = Instance.new("TextLabel")
-miniTitle.Size = UDim2.new(1, -12, 1, 0)
-miniTitle.Position = UDim2.new(0, 10, 0, 0)
-miniTitle.BackgroundTransparency = 1
-miniTitle.Text = "PLAYER SPAM"
-miniTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
-miniTitle.TextSize = 12
-miniTitle.Font = Enum.Font.GothamBold
-miniTitle.TextXAlignment = Enum.TextXAlignment.Left
-miniTitle.Parent = miniTitleBar
-
-local miniScroll = Instance.new("ScrollingFrame")
-miniScroll.Name = "PlayerList"
-miniScroll.Size = UDim2.new(1, -12, 1, -38)
-miniScroll.Position = UDim2.new(0, 6, 0, 34)
-miniScroll.BackgroundTransparency = 1
-miniScroll.BorderSizePixel = 0
-miniScroll.ScrollBarThickness = 4
-miniScroll.ScrollBarImageColor3 = Color3.fromRGB(150, 110, 235)
-miniScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-miniScroll.Parent = miniPanel
-
-local miniLayout = Instance.new("UIListLayout")
-miniLayout.Padding = UDim.new(0, 4)
-miniLayout.SortOrder = Enum.SortOrder.LayoutOrder
-miniLayout.Parent = miniScroll
-
-local function createPlayerRow(player, order)
-	local row = Instance.new("Frame")
-	row.Name = "Player_" .. player.Name
-	row.Size = UDim2.new(1, -4, 0, 34)
-	row.BackgroundColor3 = Color3.fromRGB(22, 29, 40)
-	row.BackgroundTransparency = 0.05
-	row.BorderSizePixel = 0
-	row.LayoutOrder = order
-	row.Parent = miniScroll
-	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
-
-	local avatar = Instance.new("ImageLabel")
-	avatar.Name = "Avatar"
-	avatar.Size = UDim2.new(0, 26, 0, 26)
-	avatar.Position = UDim2.new(0, 4, 0.5, -13)
-	avatar.BackgroundColor3 = Color3.fromRGB(35, 45, 60)
-	avatar.BorderSizePixel = 0
-	avatar.Image = "rbxthumb://type=AvatarHeadShot&id=" .. tostring(player.UserId) .. "&w=48&h=48"
-	avatar.Parent = row
-	Instance.new("UICorner", avatar).CornerRadius = UDim.new(1, 0)
-
-	local nameLabel = Instance.new("TextLabel")
-	nameLabel.Size = UDim2.new(1, -130, 1, 0)
-	nameLabel.Position = UDim2.new(0, 36, 0, 0)
-	nameLabel.BackgroundTransparency = 1
-	nameLabel.Text = player.DisplayName ~= "" and player.DisplayName or player.Name
-	nameLabel.TextColor3 = Color3.fromRGB(235, 240, 250)
-	nameLabel.TextSize = 12
-	nameLabel.Font = Enum.Font.Gotham
-	nameLabel.TextXAlignment = Enum.TextXAlignment.Left
-	nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
-	nameLabel.Parent = row
-
-	local spamButton = Instance.new("TextButton")
-	spamButton.Name = "SpamButton"
-	spamButton.Size = UDim2.new(0, 82, 0, 26)
-	spamButton.Position = UDim2.new(1, -86, 0.5, -13)
-	spamButton.BackgroundColor3 = Color3.fromRGB(205, 55, 70)
-	spamButton.Text = "⚡ SPAM"
-	spamButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-	spamButton.TextSize = 11
-	spamButton.Font = Enum.Font.GothamBold
-	spamButton.AutoButtonColor = false
-	spamButton.Parent = row
-	Instance.new("UICorner", spamButton).CornerRadius = UDim.new(0, 7)
-
-	local spamStroke = Instance.new("UIStroke")
-	spamStroke.Color = Color3.fromRGB(255, 120, 130)
-	spamStroke.Thickness = 1
-	spamStroke.Transparency = 0.35
-	spamStroke.Parent = spamButton
-
-	spamButton.MouseEnter:Connect(function()
-		TweenService:Create(spamButton, TweenInfo.new(0.15), {BackgroundColor3 = Color3.fromRGB(230, 70, 85)}):Play()
-	end)
-	spamButton.MouseLeave:Connect(function()
-		TweenService:Create(spamButton, TweenInfo.new(0.15), {BackgroundColor3 = Color3.fromRGB(205, 55, 70)}):Play()
-	end)
-
-	spamButton.Activated:Connect(function()
-		task.spawn(spamPlayer, player)
-	end)
-end
-
-local function refreshMiniPanel()
-	for _, child in ipairs(miniScroll:GetChildren()) do
-		if child:IsA("Frame") then
-			child:Destroy()
-		end
-	end
-
-	local list = Players:GetPlayers()
-	table.sort(list, function(a, b)
-		return string.lower(a.Name) < string.lower(b.Name)
-	end)
-
-	local order = 0
-	for _, player in ipairs(list) do
-		if player ~= LocalPlayer then
-			order = order + 1
-			createPlayerRow(player, order)
-		end
-	end
-
-	miniScroll.CanvasSize = UDim2.new(0, 0, 0, math.max(0, order * 38))
-end
-
-refreshMiniPanel()
-
-Players.PlayerAdded:Connect(function()
-	task.defer(refreshMiniPanel)
-end)
-Players.PlayerRemoving:Connect(function()
-	task.defer(refreshMiniPanel)
-end)
-
+-- Minimize
 local isMinimized = false
 local expandedSize = controlPanel.Size
 minimizeButton.Activated:Connect(function()
@@ -2872,14 +3067,15 @@ minimizeButton.Activated:Connect(function()
 	task.delay(0.32, clampPanel)
 end)
 
+-- Tray button (so mobile users can reopen the panel)
 local trayButton = Instance.new("TextButton")
 trayButton.Name = "RezDefenderTray"
 trayButton.AnchorPoint = Vector2.new(1, 0.5)
-trayButton.Size = UDim2.fromOffset(isMobile and 56 or 46, isMobile and 56 or 46)
+trayButton.Size = UDim2.fromOffset(isMobile and 48 or 42, isMobile and 48 or 42)
 trayButton.Position = UDim2.new(1, -14, 0.5, 0)
-trayButton.BackgroundColor3 = Color3.fromRGB(25, 35, 48)
+trayButton.BackgroundColor3 = Color3.fromRGB(16, 13, 8)
 trayButton.Text = "R"
-trayButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+trayButton.TextColor3 = Color3.fromRGB(255, 222, 132)
 trayButton.TextSize = 22
 trayButton.Font = Enum.Font.GothamBlack
 trayButton.AutoButtonColor = false
@@ -2887,10 +3083,43 @@ trayButton.Visible = false
 trayButton.Parent = screenGui
 Instance.new("UICorner", trayButton).CornerRadius = UDim.new(1, 0)
 
+local trayGradient = Instance.new("UIGradient")
+trayGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(150, 132, 90)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 245, 215)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(150, 132, 90)),
+})
+trayGradient.Rotation = 45
+trayGradient.Parent = trayButton
+
 local trayStroke = Instance.new("UIStroke")
-trayStroke.Color = Color3.fromRGB(80, 120, 180)
+trayStroke.Color = Color3.fromRGB(212, 175, 55)
 trayStroke.Thickness = 2
 trayStroke.Parent = trayButton
+
+TweenService:Create(trayStroke, TweenInfo.new(1.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+	Color = Color3.fromRGB(255, 230, 140),
+	Thickness = 2.8,
+}):Play()
+
+trayButton.MouseEnter:Connect(function()
+	TweenService:Create(trayButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(54, 42, 16)}):Play()
+end)
+trayButton.MouseLeave:Connect(function()
+	TweenService:Create(trayButton, TweenInfo.new(0.2), {BackgroundColor3 = Color3.fromRGB(16, 13, 8)}):Play()
+end)
+
+task.spawn(function()
+	while screenGui and screenGui.Parent do
+		trayGradient.Offset = Vector2.new(-0.6, 0)
+		local anim = TweenService:Create(trayGradient, TweenInfo.new(2.4, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), {
+			Offset = Vector2.new(0.6, 0),
+		})
+		anim:Play()
+		anim.Completed:Wait()
+		task.wait(0.15)
+	end
+end)
 
 closeButton.Activated:Connect(function()
 	controlPanel.Visible = false
@@ -2902,6 +3131,7 @@ trayButton.Activated:Connect(function()
 	controlPanel.Visible = true
 end)
 
+-- Mobile / responsive scaling + clamping
 local uiScale = Instance.new("UIScale")
 uiScale.Parent = controlPanel
 
@@ -2927,9 +3157,6 @@ function clampPanel()
 	local x = pos.X.Scale * vp.X + pos.X.Offset
 	local y = pos.Y.Scale * vp.Y + pos.Y.Offset
 	local totalHeight = size.Y
-	if miniPanel and miniPanel.Visible then
-		totalHeight = totalHeight + miniPanel.AbsoluteSize.Y + 8 * uiScale.Scale
-	end
 	x = math.clamp(x, 0, math.max(0, vp.X - size.X))
 	y = math.clamp(y, 0, math.max(0, vp.Y - totalHeight))
 	controlPanel.Position = UDim2.fromOffset(x, y)
@@ -2946,6 +3173,7 @@ if workspace.CurrentCamera then
 	end)
 end
 
+-- Dragging (mouse + touch, large header handle for mobile)
 local dragging = false
 local dragInput = nil
 local dragStart = nil
@@ -2983,6 +3211,8 @@ UserInputService.InputChanged:Connect(function(input)
 
 	local isMouseMove = dragInput.UserInputType == Enum.UserInputType.MouseButton1
 		and input.UserInputType == Enum.UserInputType.MouseMovement
+	-- Accept any touch move while a header drag is active so touch IDs / wrapped
+	-- input objects on mobile executors cannot drop the drag.
 	local isTouchMove = dragInput.UserInputType == Enum.UserInputType.Touch
 		and input.UserInputType == Enum.UserInputType.Touch
 
@@ -3008,6 +3238,10 @@ UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
+--=====================================================================
+-- Start
+--=====================================================================
+-- Infinite jump (Aurora logic: one impulse per jump request, sustained while held)
 local infJumpPending = false
 
 UserInputService.JumpRequest:Connect(function()
@@ -3030,6 +3264,7 @@ RunService.Heartbeat:Connect(function()
 		return
 	end
 
+	-- Don't fly while typing in a text box
 	if UserInputService:GetFocusedTextBox() ~= nil then
 		infJumpPending = false
 		return
@@ -3056,8 +3291,8 @@ RunService.Heartbeat:Connect(function()
 end)
 
 task.spawn(startBaseDefender)
-task.spawn(startAntiTP)
 task.spawn(startKickOnSteal)
+task.spawn(startPromptFeatures)
 task.spawn(espLoop)
 
 print("Rez's Defender loaded.")
