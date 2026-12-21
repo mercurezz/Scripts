@@ -478,7 +478,7 @@ function adminPanelGui.findProfilesScope(panel, root)
 	return panel
 end
 
-function adminPanelGui.sendCommand(command, targetPlayer)
+function adminPanelGui.sendCommand(command, targetPlayer, fast)
 	if not command or not targetPlayer or not targetPlayer.Parent then return false end
 	local root, panel = adminPanelGui.getRefs()
 	if not panel then return false end
@@ -499,6 +499,28 @@ function adminPanelGui.sendCommand(command, targetPlayer)
 		end
 
 		if not adminPanelGui.pressButton(cmdButton) then return end
+		if fast then
+			-- Fast path: yield a single frame for the command selection to apply,
+			-- then press the target immediately instead of using the slower
+			-- fixed waits + trailing wait used by the normal path.
+			task.wait()
+			local playerButton = adminPanelGui.findPlayerButton(
+				adminPanelGui.findProfilesScope(panel, root), targetPlayer
+			)
+			if not playerButton then
+				task.wait()
+				playerButton = adminPanelGui.findPlayerButton(
+					adminPanelGui.findProfilesScope(panel, root), targetPlayer
+				)
+			end
+			if not playerButton then
+				playerButton = adminPanelGui.findPlayerButton(panel, targetPlayer)
+			end
+			if playerButton and playerButton ~= cmdButton and adminPanelGui.pressButton(playerButton) then
+				fired = true
+			end
+			return
+		end
 		task.wait(0.02)
 
 		local playerButton = adminPanelGui.findPlayerButton(
@@ -825,9 +847,9 @@ local function deliverCommand(command, targetPlayer)
 	return true, reply
 end
 
-local function sendCommand(command, targetPlayer)
+local function sendCommand(command, targetPlayer, fast)
 	if not command or not targetPlayer then return false end
-	if adminPanelGui.sendCommand(command, targetPlayer) then
+	if adminPanelGui.sendCommand(command, targetPlayer, fast) then
 		return true, true
 	end
 	return deliverCommand(command, targetPlayer)
@@ -1339,8 +1361,9 @@ local function apClosest()
 		return
 	end
 
-	for _, command in ipairs({"tiny", "rocket", "inverse"}) do
-		sendCommand(command, first)
+	local commands = {"tiny", "rocket", "inverse"}
+	for _, command in ipairs(commands) do
+		sendCommand(command, first, true)
 	end
 end
 
@@ -1928,7 +1951,7 @@ local panelTitle = Instance.new("TextLabel")
 panelTitle.Size = UDim2.new(0, 112, 1, 0)
 panelTitle.Position = UDim2.new(0, 12, 0, 0)
 panelTitle.BackgroundTransparency = 1
-panelTitle.Text = "rezhub"
+panelTitle.Text = "REZ'S DEFENDER"
 panelTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
 panelTitle.TextSize = 13
 panelTitle.TextStrokeTransparency = 0.6
@@ -2119,11 +2142,14 @@ local function makeQuickButtonDraggable(button, key, onTap)
 	local pressInput = nil
 	local pressStart = nil
 	local pressPos = nil
+	local lastPos = nil
+	local touchWrapped = false
 	local dragging = false
 	local lastTapAt = 0
 	local lastDragAt = 0
 	local suppressTapUntil = 0
 	local TAP_MOVE_LIMIT = 14
+	local WRAP_STEP_LIMIT = 32
 
 	local function isPress(input)
 		return input.UserInputType == Enum.UserInputType.MouseButton1
@@ -2134,7 +2160,30 @@ local function makeQuickButtonDraggable(button, key, onTap)
 		pressInput = nil
 		pressStart = nil
 		pressPos = nil
+		lastPos = nil
+		touchWrapped = false
 		dragging = false
+	end
+
+	-- Only the touch that started on this button may move or release it. If a
+	-- mobile executor wraps that same touch in a new InputObject, accept it only
+	-- when it continues smoothly from the press location. Joystick touches are
+	-- separate InputObjects starting elsewhere, so they are ignored.
+	local function matchesTouch(input)
+		if input == pressInput then return true end
+		if not pressInput or not pressStart or not lastPos then return false end
+		if pressInput.UserInputType ~= Enum.UserInputType.Touch
+			or input.UserInputType ~= Enum.UserInputType.Touch then
+			return false
+		end
+		if not touchWrapped and (input.Position - pressStart).Magnitude > TAP_MOVE_LIMIT then
+			return false
+		end
+		if (input.Position - lastPos).Magnitude > WRAP_STEP_LIMIT then
+			return false
+		end
+		touchWrapped = true
+		return true
 	end
 
 	local function finishDrag()
@@ -2174,6 +2223,8 @@ local function makeQuickButtonDraggable(button, key, onTap)
 		pressInput = input
 		pressStart = input.Position
 		pressPos = button.Position
+		lastPos = input.Position
+		touchWrapped = false
 		dragging = false
 	end)
 
@@ -2185,6 +2236,8 @@ local function makeQuickButtonDraggable(button, key, onTap)
 		local isTouchMove = pressInput.UserInputType == Enum.UserInputType.Touch
 			and input.UserInputType == Enum.UserInputType.Touch
 		if not (isMouseMove or isTouchMove) then return end
+		if isTouchMove and not matchesTouch(input) then return end
+		lastPos = input.Position
 
 		local delta = input.Position - pressStart
 		if not dragging then
@@ -2213,6 +2266,7 @@ local function makeQuickButtonDraggable(button, key, onTap)
 		local endedTouch = pressInput.UserInputType == Enum.UserInputType.Touch
 			and input.UserInputType == Enum.UserInputType.Touch
 		if not (endedMouse or endedTouch) then return end
+		if endedTouch and not matchesTouch(input) then return end
 
 		local wasDragging = dragging
 		clearPress()
@@ -3174,10 +3228,14 @@ if workspace.CurrentCamera then
 end
 
 -- Dragging (mouse + touch, large header handle for mobile)
+do
 local dragging = false
 local dragInput = nil
 local dragStart = nil
+local dragLast = nil
+local dragWrapped = false
 local startPos = nil
+local DRAG_WRAP_STEP = 32
 
 local function updateDrag(input)
 	if not dragStart or not startPos then return end
@@ -3199,7 +3257,29 @@ local function beginPanelDrag(input)
 	dragging = true
 	dragInput = input
 	dragStart = input.Position
+	dragLast = input.Position
+	dragWrapped = false
 	startPos = controlPanel.Position
+end
+
+-- Only the header touch may move the panel; joystick touches are ignored.
+-- Wrapped same-touch InputObjects are accepted only when they continue
+-- smoothly from the header drag position.
+local function matchesDragTouch(input)
+	if input == dragInput then return true end
+	if not dragInput or not dragStart or not dragLast then return false end
+	if dragInput.UserInputType ~= Enum.UserInputType.Touch
+		or input.UserInputType ~= Enum.UserInputType.Touch then
+		return false
+	end
+	if not dragWrapped and (input.Position - dragStart).Magnitude > DRAG_WRAP_STEP then
+		return false
+	end
+	if (input.Position - dragLast).Magnitude > DRAG_WRAP_STEP then
+		return false
+	end
+	dragWrapped = true
+	return true
 end
 
 for _, handle in ipairs({dragHandle, panelTitle, dragHint}) do
@@ -3211,14 +3291,13 @@ UserInputService.InputChanged:Connect(function(input)
 
 	local isMouseMove = dragInput.UserInputType == Enum.UserInputType.MouseButton1
 		and input.UserInputType == Enum.UserInputType.MouseMovement
-	-- Accept any touch move while a header drag is active so touch IDs / wrapped
-	-- input objects on mobile executors cannot drop the drag.
 	local isTouchMove = dragInput.UserInputType == Enum.UserInputType.Touch
 		and input.UserInputType == Enum.UserInputType.Touch
+	if not (isMouseMove or isTouchMove) then return end
+	if isTouchMove and not matchesDragTouch(input) then return end
 
-	if isMouseMove or isTouchMove then
-		updateDrag(input)
-	end
+	dragLast = input.Position
+	updateDrag(input)
 end)
 
 UserInputService.InputEnded:Connect(function(input)
@@ -3228,15 +3307,18 @@ UserInputService.InputEnded:Connect(function(input)
 		and input.UserInputType == Enum.UserInputType.MouseButton1
 	local endedTouch = dragInput.UserInputType == Enum.UserInputType.Touch
 		and input.UserInputType == Enum.UserInputType.Touch
+	if not (endedMouse or endedTouch) then return end
+	if endedTouch and not matchesDragTouch(input) then return end
 
-	if endedMouse or endedTouch then
-		dragging = false
-		dragInput = nil
-		dragStart = nil
-		startPos = nil
-		clampPanel()
-	end
+	dragging = false
+	dragInput = nil
+	dragStart = nil
+	dragLast = nil
+	dragWrapped = false
+	startPos = nil
+	clampPanel()
 end)
+end
 
 --=====================================================================
 -- Start
